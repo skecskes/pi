@@ -202,7 +202,7 @@ describe("InteractiveMode compaction events", () => {
 			kind: "compaction",
 			usage,
 		});
-		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
+		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith();
 	});
 
 	test("updates the working state when the same agent run resumes after compaction", async () => {
@@ -277,15 +277,15 @@ describe("InteractiveMode compaction events", () => {
 
 		const flushCompactionQueue = Reflect.get(InteractiveMode.prototype, "flushCompactionQueue") as (
 			this: typeof fakeThis,
-			options?: { willRetry?: boolean },
 		) => Promise<void>;
 
-		await flushCompactionQueue.call(fakeThis, { willRetry: false });
+		await flushCompactionQueue.call(fakeThis);
 
 		expect(fakeThis.session.prompt).toHaveBeenCalledWith("change direction", {
 			streamingBehavior: "steer",
 			input: { inputId: "compaction-steer", source: "interactive" },
 			preflightResult: expect.any(Function),
+			onDeferred: expect.any(Function),
 		});
 		expect(fakeThis.compactionQueuedMessages).toEqual([]);
 		expect(fakeThis.showError).not.toHaveBeenCalled();

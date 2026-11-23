@@ -6,6 +6,7 @@ import { contentText } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import type { AgentSessionEvent, PromptOptions } from "../src/core/agent-session.ts";
 import {
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionFromServices,
@@ -13,6 +14,7 @@ import {
 	createAgentSessionServices,
 } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { BeforeAgentStartTrigger } from "../src/core/extensions/runner.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { InMemoryCodingAgentModelsStore } from "../src/core/models-store.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -151,6 +153,38 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		}
 	});
 
+	it("moves an owner bash reservation into a replacement session during awaited interception", async () => {
+		let release!: () => void;
+		let entered = false;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { runtime, editors } = await createRuntime((pi) => {
+			pi.on("user_bash", async () => {
+				entered = true;
+				await gate;
+				return { result: { output: "owner output\n", exitCode: 0, cancelled: false, truncated: false } };
+			});
+		});
+		const original = runtime.session;
+		const command = editors.at(-1)!.onSubmit!("!offline owner command");
+		try {
+			await vi.waitFor(() => expect(entered).toBe(true));
+			const [reservation] = original.getPendingInputs();
+			expect(reservation).toMatchObject({ source: "interactive", stage: "preflight" });
+			expect((await runtime.newSession()).cancelled).toBe(false);
+			expect(runtime.session).not.toBe(original);
+			expect(runtime.session.getPendingInputs().map((input) => input.inputId)).toEqual([reservation!.inputId]);
+			release();
+			await command;
+			expect(runtime.session.getPendingInputs()).toEqual([]);
+			expect(original.getPendingInputs()).toEqual([]);
+		} finally {
+			release();
+			await command;
+		}
+	});
+
 	it("preserves a not-yet-drained owner submission through session replacement", async () => {
 		const startSnapshots: string[][] = [];
 		const consumed: string[] = [];
@@ -198,7 +232,7 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		});
 		const probe = mode as unknown as {
 			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
-			flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+			flushCompactionQueue(): Promise<void>;
 			restoreQueuedMessagesToEditor(): number;
 		};
 		probe.queueCompactionMessage("duplicate", "steer");
@@ -206,7 +240,7 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		const initial = runtime.session.getPendingInputs();
 		expect(initial.map((entry) => entry.stage)).toEqual(["compaction", "compaction"]);
 		expect(new Set(initial.map((entry) => entry.inputId)).size).toBe(2);
-		const flush = probe.flushCompactionQueue({ willRetry: true });
+		const flush = probe.flushCompactionQueue();
 		try {
 			await vi.waitFor(() => expect(entered).toBe(true));
 			expect(runtime.session.getPendingInputs().map((entry) => entry.stage)).toEqual(["preflight", "compaction"]);
@@ -229,7 +263,17 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		const gate = new Promise<void>((resolve) => {
 			release = resolve;
 		});
+		let releaseRun!: () => void;
+		let runEntered = false;
+		const runGate = new Promise<void>((resolve) => {
+			releaseRun = resolve;
+		});
 		const { runtime, mode, editors } = await createRuntime((pi) => {
+			pi.on("before_agent_start", async () => {
+				if (runEntered) return;
+				runEntered = true;
+				await runGate;
+			});
 			pi.on("queued_input_added", async (event, ctx) => {
 				if (ctx.getPendingInputs().some((input) => input.inputId === event.inputId && input.stage === "queued")) {
 					entered = true;
@@ -239,22 +283,28 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		});
 		const probe = mode as unknown as {
 			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
-			flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+			flushCompactionQueue(): Promise<void>;
 			restoreQueuedMessagesToEditor(): number;
 		};
+		// A transfer reaches a session queue only while a run is active.
+		const running = runtime.session.prompt("active run");
+		await vi.waitFor(() => expect(runEntered).toBe(true));
+		const runId = runtime.session.getPendingInputs()[0]!.inputId;
 		probe.queueCompactionMessage("accepted once", "steer");
-		const flush = probe.flushCompactionQueue({ willRetry: true });
+		const flush = probe.flushCompactionQueue();
 		try {
 			await vi.waitFor(() => expect(entered).toBe(true));
 			expect(probe.restoreQueuedMessagesToEditor()).toBe(1);
 			expect(editors.at(-1)!.getText()).toBe("accepted once");
-			expect(runtime.session.getPendingInputs()).toEqual([]);
+			expect(runtime.session.getPendingInputs().map((input) => input.inputId)).toEqual([runId]);
 			release();
 			await flush;
 			expect(runtime.session.agent.hasQueuedMessages()).toBe(false);
 		} finally {
 			release();
+			releaseRun();
 			await flush;
+			await running;
 		}
 	});
 
@@ -272,12 +322,12 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		});
 		const probe = mode as unknown as {
 			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
-			flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+			flushCompactionQueue(): Promise<void>;
 		};
 		probe.queueCompactionMessage("duplicate", "steer");
 		probe.queueCompactionMessage("duplicate", "followUp");
 		const ids = runtime.session.getPendingInputs().map((entry) => entry.inputId);
-		await probe.flushCompactionQueue({ willRetry: false });
+		await probe.flushCompactionQueue();
 		await vi.waitFor(() => expect(consumed).toEqual(ids));
 		expect(started).toEqual(ids.map((inputId) => ({ inputId, text: "duplicate" })));
 		expect(runtime.session.messages.filter((message) => message.role === "user")).toHaveLength(2);
@@ -300,11 +350,11 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		});
 		const probe = mode as unknown as {
 			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
-			flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+			flushCompactionQueue(): Promise<void>;
 		};
 		probe.queueCompactionMessage("fast first", "steer");
 		probe.queueCompactionMessage("slow second", "followUp");
-		const flush = probe.flushCompactionQueue({ willRetry: false });
+		const flush = probe.flushCompactionQueue();
 		try {
 			await vi.waitFor(() => expect(entered).toBe(true));
 			await vi.waitFor(() => expect(runtime.session.isIdle).toBe(true));
@@ -344,16 +394,16 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 			});
 			const probe = mode as unknown as {
 				queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
-				flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+				flushCompactionQueue(): Promise<void>;
 			};
 			probe.queueCompactionMessage("slow first", "steer");
-			const flush = probe.flushCompactionQueue({ willRetry: false });
+			const flush = probe.flushCompactionQueue();
 			try {
 				await vi.waitFor(() => expect(entered).toBe(true));
 				// onSubmit and a second compaction_end take these same paths while the first flush awaits.
 				probe.queueCompactionMessage("late second", queue);
 				const ids = runtime.session.getPendingInputs().map((input) => input.inputId);
-				await probe.flushCompactionQueue({ willRetry: false });
+				await probe.flushCompactionQueue();
 				release();
 				await flush;
 				await vi.waitFor(() => expect(consumed).toEqual(ids));
@@ -374,24 +424,20 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		},
 	);
 
-	it("keeps nextTurn context and run options when an owner restores a transfer during before_agent_start", async () => {
+	it("sends a transfer whose run is already starting, with its nextTurn context, instead of withdrawing it", async () => {
 		let release!: () => void;
 		let entered = false;
 		const gate = new Promise<void>((resolve) => {
 			release = resolve;
 		});
 		const { runtime, mode, editors } = await createRuntime((pi) => {
-			pi.on("before_agent_start", async (event) => {
+			pi.on("before_agent_start", async () => {
 				if (entered) return;
 				entered = true;
-				event.systemPromptOptions.forceSystemPrompt = "Cancelled run only";
-				event.systemPromptOptions.selectedTools = [];
 				await gate;
 			});
 		});
 		const session = runtime.session;
-		const tools = session.getActiveToolNames();
-		const systemPrompt = session.systemPrompt;
 		const errors = vi.spyOn(mode, "showError");
 		await session.sendCustomMessage(
 			{ customType: "retained-next-turn", content: "Keep this exact context", display: false },
@@ -399,24 +445,21 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		);
 		const probe = mode as unknown as {
 			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
-			flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+			flushCompactionQueue(): Promise<void>;
 			restoreQueuedMessagesToEditor(): number;
 		};
-		probe.queueCompactionMessage("restore this owner input", "steer");
-		const flush = probe.flushCompactionQueue({ willRetry: false });
+		probe.queueCompactionMessage("starting owner input", "steer");
+		const flush = probe.flushCompactionQueue();
 		try {
 			await vi.waitFor(() => expect(entered).toBe(true));
-			expect(probe.restoreQueuedMessagesToEditor()).toBe(1);
-			expect(editors.at(-1)!.getText()).toBe("restore this owner input");
+			// Other submissions may already be queued into this starting run, as in Pi 1.6.0.
+			expect(probe.restoreQueuedMessagesToEditor()).toBe(0);
+			expect(editors.at(-1)!.getText()).toBe("");
 			release();
 			await flush;
 			await session.waitForIdle();
 			expect(session.getPendingInputs()).toEqual([]);
-			expect(session.messages.filter((message) => message.role === "user")).toEqual([]);
-			expect(session.systemPrompt).toBe(systemPrompt);
-			expect(session.getActiveToolNames()).toEqual(tools);
 			expect(errors).not.toHaveBeenCalled();
-			await session.prompt("next owner prompt");
 			const saved = SessionManager.open(session.sessionFile!).getEntries();
 			expect(
 				saved.filter((entry) => entry.type === "custom_message" && entry.customType === "retained-next-turn"),
@@ -427,7 +470,7 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 						? [contentText(entry.message.content, "")]
 						: [],
 				),
-			).toEqual(["next owner prompt"]);
+			).toEqual(["starting owner input"]);
 		} finally {
 			release();
 			await flush;
@@ -435,35 +478,271 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		}
 	});
 
-	it("retains only a failed compaction suffix and never clears an unrelated session queue", async () => {
-		const { runtime, mode } = await createRuntime();
+	it.each(["steer", "followUp"] as const)(
+		"sends an owner %s submitted after a refused dequeue into the starting transfer's run",
+		async (queue) => {
+			let release!: () => void;
+			let entered = false;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const consumed: string[] = [];
+			const { runtime, mode, editors } = await createRuntime((pi) => {
+				pi.on("before_agent_start", async () => {
+					if (entered) return;
+					entered = true;
+					await gate;
+				});
+				pi.on("message_start", (event) => {
+					if (event.message.role === "user" && event.input) consumed.push(event.input.inputId);
+				});
+			});
+			const session = runtime.session;
+			const probe = mode as unknown as {
+				queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+				flushCompactionQueue(): Promise<void>;
+				restoreQueuedMessagesToEditor(): number;
+			};
+			probe.queueCompactionMessage("transfer A", "steer");
+			const flush = probe.flushCompactionQueue();
+			try {
+				await vi.waitFor(() => expect(entered).toBe(true));
+				expect(probe.restoreQueuedMessagesToEditor()).toBe(0);
+				expect(session.isStreaming).toBe(true);
+				// The owner edits and resubmits while the transfer's run is still starting.
+				if (queue === "steer") await editors.at(-1)!.onSubmit!("owner B");
+				else await session.prompt("owner B", { streamingBehavior: "followUp" });
+				const ids = session.getPendingInputs().map((input) => input.inputId);
+				expect(ids).toHaveLength(2);
+				release();
+				await flush;
+				await vi.waitFor(() => expect(consumed).toEqual(ids));
+				await session.waitForIdle();
+				expect(session.getPendingInputs()).toEqual([]);
+				expect(session.getSteeringMessages()).toEqual([]);
+				expect(session.getFollowUpMessages()).toEqual([]);
+				expect(
+					SessionManager.open(session.sessionFile!)
+						.getEntries()
+						.flatMap((entry) =>
+							entry.type === "message" && entry.message.role === "user"
+								? [contentText(entry.message.content, "")]
+								: [],
+						),
+				).toEqual(["transfer A", "owner B"]);
+			} finally {
+				release();
+				await flush;
+			}
+		},
+	);
+
+	it.each([
+		["fails", "steer"],
+		["succeeds", "followUp"],
+	] as const)(
+		"keeps a deferred compaction transfer visible until its deferred preflight %s",
+		async (outcome, queue) => {
+			let releaseSettle!: () => void;
+			let settling = false;
+			let fired = false;
+			const settleGate = new Promise<void>((resolve) => {
+				releaseSettle = resolve;
+			});
+			const { runtime, mode, editors } = await createRuntime((pi) => {
+				pi.on("agent_settled", async () => {
+					if (fired) return;
+					fired = true;
+					settling = true;
+					await settleGate;
+				});
+			});
+			const session = runtime.session;
+			const errors = vi.spyOn(mode, "showError");
+			// Simulate an auth or model preflight failure of the deferred transfer only.
+			const internal = session as unknown as {
+				_preparePrompt(text: string, options?: PromptOptions): Promise<BeforeAgentStartTrigger | undefined>;
+			};
+			const prepare = internal._preparePrompt.bind(session);
+			const spy = vi.spyOn(internal, "_preparePrompt").mockImplementation((text, options) => {
+				if (outcome === "fails" && text === "deferred owner input")
+					return Promise.reject(new Error("deferred preflight failure"));
+				return prepare(text, options);
+			});
+			const probe = mode as unknown as {
+				queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+				flushCompactionQueue(): Promise<void>;
+				restoreQueuedMessagesToEditor(): number;
+				compactionQueuedMessages: unknown[];
+			};
+			const first = session.prompt("finish").then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			let flush: Promise<void> | undefined;
+			try {
+				await vi.waitFor(() => expect(settling).toBe(true));
+				// compaction_end flushes while another extension's agent_settled handler still runs.
+				probe.queueCompactionMessage("deferred owner input", queue);
+				flush = probe.flushCompactionQueue();
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				expect(probe.compactionQueuedMessages).toHaveLength(1);
+				releaseSettle();
+				// The deferred transfer's outcome belongs to the owner's submission, not the settling run.
+				expect(await first).toBeUndefined();
+				await flush;
+				await session.waitForIdle();
+				const users = SessionManager.open(session.sessionFile!)
+					.getEntries()
+					.flatMap((entry) =>
+						entry.type === "message" && entry.message.role === "user"
+							? [contentText(entry.message.content, "")]
+							: [],
+					);
+				if (outcome === "succeeds") {
+					expect(users).toEqual(["finish", "deferred owner input"]);
+					expect(probe.compactionQueuedMessages).toEqual([]);
+					expect(session.getPendingInputs()).toEqual([]);
+					expect(errors).not.toHaveBeenCalled();
+					return;
+				}
+				expect(users).toEqual(["finish"]);
+				expect(errors).toHaveBeenCalledWith("Failed to send queued message: deferred preflight failure");
+				expect(probe.compactionQueuedMessages).toHaveLength(1);
+				expect(session.getPendingInputs()).toMatchObject([{ source: "interactive", stage: "compaction" }]);
+				expect(probe.restoreQueuedMessagesToEditor()).toBe(1);
+				expect(editors.at(-1)!.getText()).toBe("deferred owner input");
+				expect(session.getPendingInputs()).toEqual([]);
+			} finally {
+				releaseSettle();
+				await first;
+				await flush;
+				spy.mockRestore();
+				errors.mockRestore();
+			}
+		},
+	);
+
+	it("starts a new run for a retry-mode transfer whose input hook outlasts the retried run", async () => {
+		let releaseRun!: () => void;
+		let releaseHook!: () => void;
+		let runEntered = false;
+		let hookEntered = false;
+		const runGate = new Promise<void>((resolve) => {
+			releaseRun = resolve;
+		});
+		const hookGate = new Promise<void>((resolve) => {
+			releaseHook = resolve;
+		});
+		const { runtime, mode } = await createRuntime((pi) => {
+			pi.on("before_agent_start", async () => {
+				if (runEntered) return;
+				runEntered = true;
+				await runGate;
+			});
+			pi.on("input", async (event) => {
+				if (event.text !== "slow transfer") return;
+				hookEntered = true;
+				await hookGate;
+			});
+		});
 		const session = runtime.session;
 		const probe = mode as unknown as {
 			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
-			flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+			handleEvent(event: AgentSessionEvent): Promise<void>;
 		};
-		await session.followUp("unrelated extension", undefined, { source: "extension" });
-		for (const text of ["first", "second", "third"]) probe.queueCompactionMessage(text, "steer");
-		const ids = session.getPendingInputs().map((entry) => entry.inputId);
-		const original = session.steer.bind(session);
-		const spy = vi.spyOn(session, "steer").mockImplementation((text, images, options) => {
-			if (text === "second") return Promise.reject(new Error("injected transfer failure"));
-			return original(text, images, options);
-		});
+		const running = session.prompt("retried run");
 		try {
-			await probe.flushCompactionQueue({ willRetry: true });
-			expect(session.getSteeringMessages()).toEqual(["first"]);
+			await vi.waitFor(() => expect(runEntered).toBe(true));
+			probe.queueCompactionMessage("slow transfer", "followUp");
+			// An overflow compaction that retries this run ends while the run is still active.
+			await probe.handleEvent({
+				type: "compaction_end",
+				reason: "overflow",
+				result: undefined,
+				aborted: false,
+				willRetry: true,
+			});
+			await vi.waitFor(() => expect(hookEntered).toBe(true));
+			releaseRun();
+			await running;
+			await session.waitForIdle();
+			expect(session.isIdle).toBe(true);
+			releaseHook();
+			await vi.waitFor(() =>
+				expect(
+					SessionManager.open(session.sessionFile!)
+						.getEntries()
+						.flatMap((entry) =>
+							entry.type === "message" && entry.message.role === "user"
+								? [contentText(entry.message.content, "")]
+								: [],
+						),
+				).toEqual(["retried run", "slow transfer"]),
+			);
+			await session.waitForIdle();
+			expect(session.getPendingInputs()).toEqual([]);
+			expect(session.getSteeringMessages()).toEqual([]);
+			expect(session.getFollowUpMessages()).toEqual([]);
+		} finally {
+			releaseRun();
+			releaseHook();
+			await running;
+		}
+	});
+
+	it("retains only a failed compaction suffix and never clears an unrelated session queue", async () => {
+		let releaseRun!: () => void;
+		let runEntered = false;
+		const runGate = new Promise<void>((resolve) => {
+			releaseRun = resolve;
+		});
+		const { runtime, mode } = await createRuntime((pi) => {
+			pi.on("before_agent_start", async () => {
+				if (runEntered) return;
+				runEntered = true;
+				await runGate;
+			});
+		});
+		const session = runtime.session;
+		const errors = vi.spyOn(mode, "showError");
+		const probe = mode as unknown as {
+			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+			flushCompactionQueue(): Promise<void>;
+		};
+		// Keep a run active so accepted transfers stay in the session queue.
+		const running = session.prompt("active run");
+		try {
+			await vi.waitFor(() => expect(runEntered).toBe(true));
+			const runId = session.getPendingInputs()[0]!.inputId;
+			await session.followUp("unrelated extension", undefined, { source: "extension" });
+			for (const text of ["first", "second", "third"]) probe.queueCompactionMessage(text, "steer");
+			const ids = session.getPendingInputs().map((entry) => entry.inputId);
+			const original = session.prompt.bind(session);
+			const spy = vi.spyOn(session, "prompt").mockImplementation((text, options) => {
+				if (text === "second") return Promise.reject(new Error("injected transfer failure"));
+				return original(text, options);
+			});
+			try {
+				await probe.flushCompactionQueue();
+				expect(errors).toHaveBeenCalledWith("Failed to send queued message: injected transfer failure");
+				expect(session.getSteeringMessages()).toEqual(["first"]);
+				expect(session.getFollowUpMessages()).toEqual(["unrelated extension"]);
+				expect(session.getPendingInputs().map((entry) => entry.inputId)).toEqual(ids);
+			} finally {
+				spy.mockRestore();
+			}
+			await probe.flushCompactionQueue();
+			expect(session.getSteeringMessages()).toEqual(["first", "second", "third"]);
 			expect(session.getFollowUpMessages()).toEqual(["unrelated extension"]);
 			expect(session.getPendingInputs().map((entry) => entry.inputId)).toEqual(ids);
+			session.clearQueue();
+			expect(session.getPendingInputs().map((entry) => entry.inputId)).toEqual([runId]);
 		} finally {
-			spy.mockRestore();
+			releaseRun();
+			await running;
+			errors.mockRestore();
 		}
-		await probe.flushCompactionQueue({ willRetry: true });
-		expect(session.getSteeringMessages()).toEqual(["first", "second", "third"]);
-		expect(session.getFollowUpMessages()).toEqual(["unrelated extension"]);
-		expect(session.getPendingInputs().map((entry) => entry.inputId)).toEqual(ids);
-		session.clearQueue();
-		expect(session.getPendingInputs()).toEqual([]);
 	});
 
 	it("keeps unsaved history, order, navigation, draft and embedded status through a real reload", async () => {
