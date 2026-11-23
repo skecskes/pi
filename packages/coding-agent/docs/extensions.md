@@ -1158,6 +1158,44 @@ pi.on("input", async (event, ctx) => {
 
 Transforms chain across handlers. See [input-transform.ts](../examples/extensions/input-transform.ts) and [input-transform-streaming.ts](../examples/extensions/input-transform-streaming.ts) for `streamingBehavior`-aware routing.
 
+#### queued_input_added
+
+Fired after a submission is committed to a steering, follow-up or interactive compaction queue. `inputId` and `source` identify the submission across input transforms and queue transfers. `text` is the original submission and `queuedText` is the text after transforms and expansion.
+
+```typescript
+pi.on("queued_input_added", (event) => {
+  // event.inputId - opaque ID, not derived from text
+  // event.source - "interactive" | "rpc" | "extension"
+  // event.queue - "steer" | "followUp"
+  // event.text - the text as submitted
+  // event.queuedText - the text stored in the queue (after transforms and expansion)
+});
+```
+
+`queuedText` equals `text` for the compaction queue. A transfer into a session queue fires another acceptance event with the **same ID**, not a new submission. Observers run asynchronously: removal or consumption may occur before a later acceptance handler runs. Do not rebuild pending state from notification arrival order; read `ctx.getPendingInputs()`.
+
+#### queued_input_restored
+
+Fired when a queued input is removed without consumption. Escape/dequeue report `reason: "restored"`; direct `session.clearQueue()` reports `reason: "cleared"`. Consumed submissions instead have their identity in `message_start.input`.
+
+```typescript
+pi.on("queued_input_restored", (event) => {
+  // event.inputId, event.source - exact removed submission
+  // event.reason - "restored" | "cleared"
+  // event.queue - "steer" | "followUp"
+  // event.text - the text as originally submitted
+  // event.queuedText - the queued text that was removed
+});
+```
+
+One event fires per removed queued entry. Text is display data, not identity; two identical submissions have different IDs.
+
+#### Pending input state
+
+`ctx.getPendingInputs()` returns a fresh snapshot of submissions still in `preflight`, `compaction`, or `queued` state. Each entry has `inputId`, `source`, `stage`, and `since` (Unix milliseconds). State is committed before asynchronous input handlers or queue observers run, including interactive submissions waiting for the main input loop. A handled/rejected input disappears automatically; there is no timeout or manual-resume requirement. Consumed entries disappear before user `message_start` handlers run. Active runs remain observable through `ctx.isIdle()`.
+
+The same ID appears in `input.inputId`, queue events and user `message_start.input`. Raw Agent messages that bypass AgentSession have no submission identity. A compaction transfer preserves its ID through retries; an owner dequeue cancels that ID even while a transfer awaits an input hook. Partial transfer failure retains only unaccepted entries, without clearing unrelated session queues.
+
 <a id="use-extension-context"></a>
 
 ## ExtensionContext
@@ -3161,6 +3199,7 @@ export default function (pi: ExtensionAPI) {
 - Factory receives `tui`, `theme`, and `keybindings` from the app
 - Use `ctx.ui.getEditorComponent()` before `setEditorComponent()` to wrap the previously configured custom editor
 - Pass `undefined` to restore default: `ctx.ui.setEditorComponent(undefined)`
+- Editors can expose `getHistory()` and `setHistory(entries)` with newest-first snapshots. Pi copies history on factory swaps, including fresh extension reloads. A setter replaces existing history exactly; without it, Pi falls back to oldest-first `addToHistory()` replay. Draft text is copied separately; cursor and undo state are not transferred.
 
 To compose with another extension that already replaced the editor, capture the previous factory before setting yours:
 

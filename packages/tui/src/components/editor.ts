@@ -443,6 +443,17 @@ export class Editor implements Component, Focusable {
 		}
 	}
 
+	/** Current history entries, newest first (copy). */
+	getHistory(): string[] {
+		return [...this.history];
+	}
+
+	/** Replace history exactly, keeping the same newest-first order and 100-entry limit. */
+	setHistory(history: readonly string[]): void {
+		this.history = history.slice(0, 100);
+		this.exitHistoryBrowsing();
+	}
+
 	private isEditorEmpty(): boolean {
 		return this.state.lines.length === 1 && this.state.lines[0] === "";
 	}

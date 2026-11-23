@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
@@ -92,10 +93,12 @@ import {
 	type ExtensionMode,
 	ExtensionRunner,
 	type ExtensionUIContext,
+	type InputIdentity,
 	type InputSource,
 	type MessageEndEvent,
 	type MessageStartEvent,
 	type MessageUpdateEvent,
+	type PendingInput,
 	type ReplacedSessionContext,
 	type SessionBeforeCompactResult,
 	type SessionBeforeTreeResult,
@@ -335,6 +338,8 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
 	source?: InputSource;
+	/** Internal identity retained when interactive mode transfers an already accepted submission. */
+	input?: InputIdentity;
 	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
 	preflightResult?: (disposition: PromptDisposition) => void;
 }
@@ -426,6 +431,11 @@ export class AgentSession {
 	private _steeringMessages: string[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
+	/** Submission metadata paired by index with the display queues. Identity, not text, determines consumption. */
+	private _steeringSubmitted: Array<{ message: AgentMessage; text: string; input: InputIdentity }> = [];
+	private _followUpSubmitted: Array<{ message: AgentMessage; text: string; input: InputIdentity }> = [];
+	private _messageInputs = new WeakMap<AgentMessage, InputIdentity>();
+	private _pendingInputs = new Map<string, PendingInput>();
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -1186,17 +1196,21 @@ export class AgentSession {
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			const messageText = contentText(event.message.content, "");
-			// Check steering queue first
-			const steeringIndex = this._steeringMessages.indexOf(messageText);
+			const input = this._messageInputs.get(event.message);
+			if (input) this._pendingInputs.delete(input.inputId);
+			// Agent-core delivers the queued message object unchanged, as the image-normalization
+			// WeakSet below also relies on. Equal text from another source is not the same input.
+			const steeringIndex = this._steeringSubmitted.findIndex((input) => input.message === event.message);
 			if (steeringIndex !== -1) {
 				this._steeringMessages.splice(steeringIndex, 1);
+				this._steeringSubmitted.splice(steeringIndex, 1);
 				this._emitQueueUpdate();
 			} else {
 				// Check follow-up queue
-				const followUpIndex = this._followUpMessages.indexOf(messageText);
+				const followUpIndex = this._followUpSubmitted.findIndex((input) => input.message === event.message);
 				if (followUpIndex !== -1) {
 					this._followUpMessages.splice(followUpIndex, 1);
+					this._followUpSubmitted.splice(followUpIndex, 1);
 					this._emitQueueUpdate();
 				}
 			}
@@ -1391,6 +1405,7 @@ export class AgentSession {
 			const extensionEvent: MessageStartEvent = {
 				type: "message_start",
 				message: event.message,
+				input: this._messageInputs.get(event.message),
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "message_update") {
@@ -1955,12 +1970,18 @@ export class AgentSession {
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+	private async _startRun(
+		trigger: BeforeAgentStartTrigger,
+		onStarted?: () => void,
+		input?: InputIdentity,
+	): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
 		try {
-			messages = await this._prepareRun(trigger);
+			messages = await this._prepareRun(trigger, input);
+			if (input && !this._pendingInputs.has(input.inputId))
+				throw new Error("Input was cancelled before starting a run");
 		} catch (error) {
 			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
@@ -2008,7 +2029,7 @@ export class AgentSession {
 	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
 	 * system patch first when the prompt changed.
 	 */
-	private async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
+	private async _prepareRun(trigger: BeforeAgentStartTrigger, input?: InputIdentity): Promise<AgentMessage[]> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -2035,11 +2056,13 @@ export class AgentSession {
 			const normalized = await this._normalizePromptImages(trigger.images);
 			const text =
 				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
-			messages.push({
+			const message: AgentMessage = {
 				role: "user",
 				content: [{ type: "text", text }, ...normalized.images],
 				timestamp: Date.now(),
-			});
+			};
+			if (input) this._messageInputs.set(message, input);
+			messages.push(message);
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
 		messages.push(...this._pendingNextTurnMessages);
@@ -2128,12 +2151,13 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		inputId?: string,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
 		if (!this._extensionRunner.hasHandlers("input")) {
 			return { text, images };
 		}
 
-		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior);
+		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior, inputId);
 		if (inputResult.action === "handled") {
 			return undefined;
 		}
@@ -2175,39 +2199,53 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		const input = options?.input ?? this.beginInput(options?.source ?? "interactive");
 		if (this._isEmittingAgentSettled) {
-			this._deferredSettledActions.push(async () => await this.prompt(text, options));
+			this._deferredSettledActions.push(async () => await this.prompt(text, { ...options, input }));
 			return;
 		}
-		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
-		const preflightResult = options?.preflightResult;
-		// Handle extension commands first (execute immediately, even during streaming)
-		// Extension commands manage their own LLM interaction via pi.sendMessage()
-		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this._tryExecuteExtensionCommand(text);
-			if (handled) {
-				// Extension command executed, no prompt to send
-				preflightResult?.("handled");
-				return;
-			}
-		}
-
-		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
-			throw new Error(
-				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
-			);
-		}
-
-		// Reserve the context through async input hooks and auth checks so tree navigation cannot
-		// start meanwhile (#9154). _startRun marks the run active synchronously, so there is no gap.
-		this._promptPreflightCount++;
-		let trigger: BeforeAgentStartTrigger | undefined;
+		const pending = this._pendingInputs.get(input.inputId);
+		if (!pending) return;
+		const previousStage = pending.stage;
+		pending.stage = "preflight";
 		try {
-			trigger = await this._preparePrompt(text, options);
+			const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+			const preflightResult = options?.preflightResult;
+			// Handle extension commands first (execute immediately, even during streaming)
+			// Extension commands manage their own LLM interaction via pi.sendMessage()
+			if (expandPromptTemplates && text.startsWith("/")) {
+				const handled = await this._tryExecuteExtensionCommand(text);
+				if (handled) {
+					// Extension command executed, no prompt to send
+					preflightResult?.("handled");
+					return;
+				}
+			}
+
+			if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
+				throw new Error(
+					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+				);
+			}
+
+			// Reserve the context through async input hooks and auth checks so tree navigation cannot
+			// start meanwhile (#9154). _startRun marks the run active synchronously, so there is no gap.
+			this._promptPreflightCount++;
+			let trigger: BeforeAgentStartTrigger | undefined;
+			try {
+				trigger = await this._preparePrompt(text, { ...options, input });
+			} finally {
+				this._promptPreflightCount--;
+			}
+			if (trigger && this._pendingInputs.has(input.inputId))
+				await this._startRun(trigger, () => preflightResult?.("started"), input);
+		} catch (error) {
+			if (previousStage === "compaction" && this._pendingInputs.get(input.inputId)?.stage === "preflight")
+				pending.stage = "compaction";
+			throw error;
 		} finally {
-			this._promptPreflightCount--;
+			if (this._pendingInputs.get(input.inputId)?.stage === "preflight") this._pendingInputs.delete(input.inputId);
 		}
-		if (trigger) await this._startRun(trigger, () => preflightResult?.("started"));
 	}
 
 	/**
@@ -2222,8 +2260,9 @@ export class AgentSession {
 		const processedInput = await this._runInputHandlers(
 			text,
 			options?.images,
-			options?.source ?? "interactive",
+			options?.input?.source ?? options?.source ?? "interactive",
 			this.isStreaming ? options?.streamingBehavior : undefined,
+			options?.input?.inputId,
 		);
 		if (!processedInput) {
 			preflightResult?.("handled");
@@ -2246,9 +2285,9 @@ export class AgentSession {
 				);
 			}
 			if (options.streamingBehavior === "followUp") {
-				await this._queueFollowUp(expandedText, currentImages);
+				await this._queueFollowUp(expandedText, currentImages, text, options?.input);
 			} else {
-				await this._queueSteer(expandedText, currentImages);
+				await this._queueSteer(expandedText, currentImages, text, options?.input);
 			}
 			preflightResult?.("queued");
 			return undefined;
@@ -2342,28 +2381,42 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		behavior: "steer" | "followUp",
 		source: InputSource,
+		input: InputIdentity = this.beginInput(source),
 	): Promise<QueuedInputDisposition> {
-		if (text.startsWith("/")) {
-			this._throwIfExtensionCommand(text);
+		const pending = this._pendingInputs.get(input.inputId);
+		if (!pending) return "handled";
+		const previousStage = pending.stage;
+		pending.stage = "preflight";
+		try {
+			if (text.startsWith("/")) {
+				this._throwIfExtensionCommand(text);
+			}
+
+			const processedInput = await this._runInputHandlers(
+				text,
+				images,
+				source,
+				this.isStreaming ? behavior : undefined,
+				input.inputId,
+			);
+			if (!processedInput || !this._pendingInputs.has(input.inputId)) return "handled";
+
+			let expandedText = this._expandSkillCommand(processedInput.text);
+			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+
+			if (behavior === "steer") {
+				await this._queueSteer(expandedText, processedInput.images, text, input);
+			} else {
+				await this._queueFollowUp(expandedText, processedInput.images, text, input);
+			}
+			return "queued";
+		} catch (error) {
+			if (previousStage === "compaction" && this._pendingInputs.get(input.inputId)?.stage === "preflight")
+				pending.stage = "compaction";
+			throw error;
+		} finally {
+			if (this._pendingInputs.get(input.inputId)?.stage === "preflight") this._pendingInputs.delete(input.inputId);
 		}
-
-		const processedInput = await this._runInputHandlers(
-			text,
-			images,
-			source,
-			this.isStreaming ? behavior : undefined,
-		);
-		if (!processedInput) return "handled";
-
-		let expandedText = this._expandSkillCommand(processedInput.text);
-		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
-
-		if (behavior === "steer") {
-			await this._queueSteer(expandedText, processedInput.images);
-		} else {
-			await this._queueFollowUp(expandedText, processedInput.images);
-		}
-		return "queued";
 	}
 
 	/**
@@ -2378,9 +2431,15 @@ export class AgentSession {
 	async steer(
 		text: string,
 		images?: ImageContent[],
-		options?: { source?: InputSource },
+		options?: { source?: InputSource; input?: InputIdentity },
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
+		return this._queueUserInput(
+			text,
+			images,
+			"steer",
+			options?.source ?? options?.input?.source ?? "interactive",
+			options?.input,
+		);
 	}
 
 	/**
@@ -2394,39 +2453,80 @@ export class AgentSession {
 	async followUp(
 		text: string,
 		images?: ImageContent[],
-		options?: { source?: InputSource },
+		options?: { source?: InputSource; input?: InputIdentity },
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
+		return this._queueUserInput(
+			text,
+			images,
+			"followUp",
+			options?.source ?? options?.input?.source ?? "interactive",
+			options?.input,
+		);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
+	private async _queueSteer(
+		text: string,
+		images?: ImageContent[],
+		submittedText = text,
+		input: InputIdentity = this.beginInput("extension"),
+	): Promise<void> {
+		const pending = this._pendingInputs.get(input.inputId);
+		if (!pending) return;
+		pending.stage = "queued";
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
+		this._steeringMessages.push(text);
+		this._steeringSubmitted.push({ message, text: submittedText, input });
+		this._messageInputs.set(message, input);
 		this.agent.steer(message);
+		// Commit both queue representations before notifying reentrant or async observers.
+		this._emitQueueUpdate();
+		await this._emitQueuedInputAdded("steer", submittedText, text, input);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
+	private async _queueFollowUp(
+		text: string,
+		images?: ImageContent[],
+		submittedText = text,
+		input: InputIdentity = this.beginInput("extension"),
+	): Promise<void> {
+		const pending = this._pendingInputs.get(input.inputId);
+		if (!pending) return;
+		pending.stage = "queued";
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
+		this._followUpMessages.push(text);
+		this._followUpSubmitted.push({ message, text: submittedText, input });
+		this._messageInputs.set(message, input);
 		this.agent.followUp(message);
+		// Commit both queue representations before notifying reentrant or async observers.
+		this._emitQueueUpdate();
+		await this._emitQueuedInputAdded("followUp", submittedText, text, input);
+	}
+
+	/** Tell extensions with queued_input_added handlers that a submitted input was accepted into a queue. */
+	private async _emitQueuedInputAdded(
+		queue: "steer" | "followUp",
+		text: string,
+		queuedText: string,
+		input: InputIdentity,
+	): Promise<void> {
+		if (!this._extensionRunner.hasHandlers("queued_input_added")) return;
+		await this._extensionRunner.emit({ type: "queued_input_added", queue, text, queuedText, ...input });
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -2581,14 +2681,55 @@ export class AgentSession {
 	 * Useful for restoring to editor when user aborts.
 	 * @returns Object with steering and followUp arrays
 	 */
-	clearQueue(): { steering: string[]; followUp: string[] } {
+	clearQueue(reason: "cleared" | "restored" = "cleared"): { steering: string[]; followUp: string[] } {
+		const removed = [
+			...this._steeringSubmitted.map((entry, i) => ({
+				...entry.input,
+				text: entry.text,
+				queuedText: this._steeringMessages[i]!,
+				queue: "steer" as const,
+			})),
+			...this._followUpSubmitted.map((entry, i) => ({
+				...entry.input,
+				text: entry.text,
+				queuedText: this._followUpMessages[i]!,
+				queue: "followUp" as const,
+			})),
+		];
 		const steering = [...this._steeringMessages];
 		const followUp = [...this._followUpMessages];
 		this._steeringMessages = [];
 		this._followUpMessages = [];
+		this._steeringSubmitted = [];
+		this._followUpSubmitted = [];
 		this.agent.clearAllQueues();
+		for (const entry of removed) this._pendingInputs.delete(entry.inputId);
 		this._emitQueueUpdate();
+		for (const entry of removed) void this._extensionRunner.emit({ type: "queued_input_restored", reason, ...entry });
 		return { steering, followUp };
+	}
+
+	/** Reserve a submission before asynchronous work. Reuse an ID only when moving a local UI submission to a new session. */
+	beginInput(
+		source: InputSource,
+		stage: PendingInput["stage"] = "preflight",
+		inputId: string = randomUUID(),
+	): InputIdentity {
+		const input = { inputId, source };
+		this._pendingInputs.set(input.inputId, { ...input, stage, since: Date.now() });
+		return input;
+	}
+
+	/** Remove an interactive submission that was restored without reaching an Agent queue. */
+	cancelInput(input: InputIdentity): void {
+		if (this._pendingInputs.get(input.inputId)?.stage === "queued")
+			throw new Error("Use clearQueue to remove an accepted queue entry");
+		this._pendingInputs.delete(input.inputId);
+	}
+
+	/** Current submission state, independent of asynchronous notification order. */
+	getPendingInputs(): readonly PendingInput[] {
+		return [...this._pendingInputs.values()].map((input) => ({ ...input }));
 	}
 
 	/** Number of pending messages (includes both steering and follow-up) */
@@ -2604,6 +2745,14 @@ export class AgentSession {
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
 		return this._followUpMessages;
+	}
+
+	/** The text as originally submitted for each queued entry, paired by index with the queues above. */
+	getQueuedSubmittedTexts(): { steering: readonly string[]; followUp: readonly string[] } {
+		return {
+			steering: this._steeringSubmitted.map((input) => input.text),
+			followUp: this._followUpSubmitted.map((input) => input.text),
+		};
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -3618,6 +3767,7 @@ export class AgentSession {
 					void this.abort();
 				},
 				hasPendingMessages: () => this.pendingMessageCount > 0,
+				getPendingInputs: () => this.getPendingInputs(),
 				shutdown: () => {
 					this._extensionShutdownHandler?.();
 				},

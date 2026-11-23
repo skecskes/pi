@@ -39,6 +39,12 @@ export interface EditorComponent extends Component {
 	/** Add text to history for up/down navigation */
 	addToHistory?(text: string): void;
 
+	/** Current history entries, newest first. Used to carry history across editor swaps. */
+	getHistory?(): readonly string[];
+
+	/** Replace history with a newest-first snapshot, without replaying into existing entries. */
+	setHistory?(history: readonly string[]): void;
+
 	// =========================================================================
 	// Advanced text manipulation (optional)
 	// =========================================================================

@@ -380,6 +380,8 @@ export interface ExtensionContext {
 	abort(): void;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
+	/** Authoritative submissions still in preflight, compaction or a delivery queue. */
+	getPendingInputs(): readonly PendingInput[];
 	/** Gracefully shutdown pi and exit. Available in all contexts. */
 	shutdown(): void;
 	/** Get current context usage for the active model. */
@@ -1104,6 +1106,8 @@ export interface TurnEndEvent extends BoundaryState {
 export interface MessageStartEvent {
 	type: "message_start";
 	message: AgentMessage;
+	/** Submission identity for user messages submitted through AgentSession; absent for raw Agent messages. */
+	input?: InputIdentity;
 }
 
 /** Fired during assistant message streaming with token-by-token updates */
@@ -1196,9 +1200,23 @@ export interface UserBashEvent {
 /** Source of user input */
 export type InputSource = "interactive" | "rpc" | "extension";
 
+/** Opaque identity of one submission, unchanged by input transforms or queue transfers. */
+export interface InputIdentity {
+	inputId: string;
+	source: InputSource;
+}
+
+/** A submission not yet consumed, handled, rejected or removed. */
+export interface PendingInput extends InputIdentity {
+	stage: "preflight" | "compaction" | "queued";
+	since: number;
+}
+
 /** Fired when user input is received, before agent processing */
 export interface InputEvent {
 	type: "input";
+	/** Session submission ID; absent when emitInput is called directly without a submission. */
+	inputId?: string;
 	/** The input text */
 	text: string;
 	/** Attached images, if any */
@@ -1214,6 +1232,30 @@ export type InputEventResult =
 	| { action: "continue" }
 	| { action: "transform"; text: string; images?: ImageContent[] }
 	| { action: "handled" };
+
+/** Fired when a submitted input is accepted into a queue while the agent runs, or into the interactive compaction queue. */
+export interface QueuedInputAddedEvent extends InputIdentity {
+	type: "queued_input_added";
+	/** Which queue accepted the input. */
+	queue: "steer" | "followUp";
+	/** The text as submitted, before input handlers, skill and template expansion. */
+	text: string;
+	/** The queued text after input handlers and expansion; equals `text` for the compaction queue. */
+	queuedText: string;
+}
+
+/** Fired when a queued input is removed without consumption, including direct queue clearing. */
+export interface QueuedInputRestoredEvent extends InputIdentity {
+	type: "queued_input_restored";
+	/** Whether the caller restored to the editor or cleared a queue without restoring it. */
+	reason: "restored" | "cleared";
+	/** Which queue held the input. */
+	queue: "steer" | "followUp";
+	/** The text as originally submitted. */
+	text: string;
+	/** The queued text that was removed. */
+	queuedText: string;
+}
 
 // ============================================================================
 // Tool Events
@@ -1462,6 +1504,8 @@ export type ExtensionEvent =
 	| ThinkingLevelSelectEvent
 	| UserBashEvent
 	| InputEvent
+	| QueuedInputAddedEvent
+	| QueuedInputRestoredEvent
 	| ToolCallEvent
 	| ToolResultEvent;
 
@@ -1716,6 +1760,8 @@ export interface ExtensionAPI {
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): () => void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): () => void;
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): () => void;
+	on(event: "queued_input_added", handler: ExtensionHandler<QueuedInputAddedEvent>): () => void;
+	on(event: "queued_input_restored", handler: ExtensionHandler<QueuedInputRestoredEvent>): () => void;
 
 	// =========================================================================
 	// Tool Registration
@@ -2278,6 +2324,7 @@ export interface ExtensionContextActions {
 	getSignal: () => AbortSignal | undefined;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
+	getPendingInputs?: () => readonly PendingInput[];
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;
