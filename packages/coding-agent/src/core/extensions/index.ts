@@ -109,6 +109,7 @@ export type {
 	// Events - Input
 	InputEvent,
 	InputEventResult,
+	InputIdentity,
 	InputSource,
 	KeybindingHints,
 	KeybindingsManager,
@@ -131,6 +132,7 @@ export type {
 	ModelSelectEvent,
 	ModelSelectSource,
 	NormalizedBuildSystemPromptOptions,
+	PendingInput,
 	PowerShellToolCallEvent,
 	PowerShellToolResultEvent,
 	ProjectTrustContext,
@@ -142,6 +144,8 @@ export type {
 	ProviderConfig,
 	ProviderModelConfig,
 	ProviderStreamEvent,
+	QueuedInputAddedEvent,
+	QueuedInputRestoredEvent,
 	ReadToolCallEvent,
 	ReadToolResultEvent,
 	// Commands
