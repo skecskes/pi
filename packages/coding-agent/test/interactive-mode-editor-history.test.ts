@@ -185,6 +185,43 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		}
 	});
 
+	it("moves every overlapping owner bash reservation into a replacement session", async () => {
+		let release!: () => void;
+		let entered = 0;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { runtime, editors } = await createRuntime((pi) => {
+			pi.on("user_bash", async () => {
+				entered++;
+				await gate;
+				return { result: { output: "owner output\n", exitCode: 0, cancelled: false, truncated: false } };
+			});
+		});
+		const original = runtime.session;
+		const editor = editors.at(-1)!;
+		const first = editor.onSubmit!("!first command");
+		await vi.waitFor(() => expect(entered).toBe(1));
+		// Interception does not count as running bash, so a second command is accepted meanwhile.
+		const second = editor.onSubmit!("!second command");
+		try {
+			await vi.waitFor(() => expect(entered).toBe(2));
+			const reserved = original.getPendingInputs().map((input) => input.inputId);
+			expect(reserved).toHaveLength(2);
+			expect((await runtime.newSession()).cancelled).toBe(false);
+			expect(runtime.session.getPendingInputs().map((input) => input.inputId)).toEqual(reserved);
+			release();
+			await first;
+			await second;
+			expect(runtime.session.getPendingInputs()).toEqual([]);
+			expect(original.getPendingInputs()).toEqual([]);
+		} finally {
+			release();
+			await first;
+			await second;
+		}
+	});
+
 	it("preserves a not-yet-drained owner submission through session replacement", async () => {
 		const startSnapshots: string[][] = [];
 		const consumed: string[] = [];
@@ -690,6 +727,157 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 			await running;
 		}
 	});
+
+	it("keeps a refused-dequeue transfer visible and removable when its run's preparation then fails", async () => {
+		let release!: () => void;
+		let entered = false;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { runtime, mode, editors } = await createRuntime((pi) => {
+			pi.on("before_agent_start", async (event) => {
+				if (entered) return;
+				entered = true;
+				await gate;
+				// A real post-hook preparation failure: buildSystemPromptSections rejects this name.
+				(event.systemPromptOptions.sections as Record<string, string>)["bad name!"] = "x";
+			});
+		});
+		const session = runtime.session;
+		const errors = vi.spyOn(mode, "showError");
+		const probe = mode as unknown as {
+			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+			flushCompactionQueue(): Promise<void>;
+			restoreQueuedMessagesToEditor(): number;
+			compactionQueuedMessages: unknown[];
+		};
+		probe.queueCompactionMessage("transfer A", "steer");
+		const flush = probe.flushCompactionQueue();
+		try {
+			await vi.waitFor(() => expect(entered).toBe(true));
+			expect(probe.restoreQueuedMessagesToEditor()).toBe(0);
+			// The starting run still owns it, so it stays visible rather than disappearing.
+			expect(probe.compactionQueuedMessages).toHaveLength(1);
+			release();
+			await flush;
+			await session.waitForIdle();
+			expect(errors).toHaveBeenCalledWith(
+				"Failed to send queued message: Invalid system prompt section name: bad name!",
+			);
+			expect(session.messages.filter((message) => message.role === "user")).toEqual([]);
+			expect(probe.compactionQueuedMessages).toHaveLength(1);
+			expect(session.getPendingInputs()).toMatchObject([{ source: "interactive", stage: "compaction" }]);
+			expect(probe.restoreQueuedMessagesToEditor()).toBe(1);
+			expect(editors.at(-1)!.getText()).toBe("transfer A");
+			expect(session.getPendingInputs()).toEqual([]);
+		} finally {
+			release();
+			await flush;
+			errors.mockRestore();
+		}
+	});
+
+	it.each(["fails", "succeeds"] as const)(
+		"keeps a transfer deferred by two settling runs visible until its deferred preflight %s",
+		async (outcome) => {
+			let settleCount = 0;
+			let inFirstSettle = false;
+			let inSecondSettle = false;
+			let releaseFirst!: () => void;
+			let releaseSecond!: () => void;
+			const firstGate = new Promise<void>((resolve) => {
+				releaseFirst = resolve;
+			});
+			const secondGate = new Promise<void>((resolve) => {
+				releaseSecond = resolve;
+			});
+			const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+			const { runtime, mode, editors } = await createRuntime((pi) => {
+				pi.on("agent_settled", async () => {
+					settleCount++;
+					if (settleCount === 1) {
+						inFirstSettle = true;
+						await firstGate;
+					} else if (settleCount === 2) {
+						inSecondSettle = true;
+						await secondGate;
+					}
+				});
+				// A deferred command that starts a detached run, which settles while the transfer is deferred.
+				pi.registerCommand("detach", {
+					description: "start a detached run and wait until it settles",
+					handler: async () => {
+						pi.sendMessage(
+							{ customType: "detached", content: "detached run", display: false },
+							{ triggerTurn: true },
+						);
+						for (let i = 0; i < 500 && !inSecondSettle; i++) await sleep(5);
+					},
+				});
+			});
+			const session = runtime.session;
+			const errors = vi.spyOn(mode, "showError");
+			const internal = session as unknown as {
+				_preparePrompt(text: string, options?: PromptOptions): Promise<BeforeAgentStartTrigger | undefined>;
+			};
+			const prepare = internal._preparePrompt.bind(session);
+			const spy = vi.spyOn(internal, "_preparePrompt").mockImplementation((text, options) => {
+				if (outcome === "fails" && text === "deferred owner input")
+					return Promise.reject(new Error("deferred preflight failure"));
+				return prepare(text, options);
+			});
+			const probe = mode as unknown as {
+				queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+				flushCompactionQueue(): Promise<void>;
+				restoreQueuedMessagesToEditor(): number;
+				compactionQueuedMessages: unknown[];
+			};
+			const first = session.prompt("finish").then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			let flush: Promise<void> | undefined;
+			try {
+				await vi.waitFor(() => expect(inFirstSettle).toBe(true));
+				const command = session.prompt("/detach");
+				probe.queueCompactionMessage("deferred owner input", "steer");
+				flush = probe.flushCompactionQueue();
+				await command;
+				releaseFirst();
+				await vi.waitFor(() => expect(inSecondSettle).toBe(true), { timeout: 5000 });
+				await sleep(20);
+				// Deferred again by the detached run's settle: still not accepted, so still visible.
+				expect(probe.compactionQueuedMessages).toHaveLength(1);
+				releaseSecond();
+				expect(await first).toBeUndefined();
+				await flush;
+				await session.waitForIdle();
+				const sent = session.messages.flatMap((message) =>
+					message.role === "user" ? [contentText(message.content, "")] : [],
+				);
+				if (outcome === "succeeds") {
+					expect(sent.filter((text) => text === "deferred owner input")).toHaveLength(1);
+					expect(probe.compactionQueuedMessages).toEqual([]);
+					expect(session.getPendingInputs()).toEqual([]);
+					expect(errors).not.toHaveBeenCalled();
+					return;
+				}
+				expect(sent).not.toContain("deferred owner input");
+				expect(errors).toHaveBeenCalledWith("Failed to send queued message: deferred preflight failure");
+				expect(probe.compactionQueuedMessages).toHaveLength(1);
+				expect(probe.restoreQueuedMessagesToEditor()).toBe(1);
+				expect(editors.at(-1)!.getText()).toBe("deferred owner input");
+				expect(session.getPendingInputs()).toEqual([]);
+			} finally {
+				releaseFirst();
+				releaseSecond();
+				await first;
+				await flush;
+				spy.mockRestore();
+				errors.mockRestore();
+			}
+		},
+	);
 
 	it("retains only a failed compaction suffix and never clears an unrelated session queue", async () => {
 		let releaseRun!: () => void;
