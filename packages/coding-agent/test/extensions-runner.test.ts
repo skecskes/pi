@@ -22,6 +22,7 @@ import type {
 	ExtensionFactory,
 	ExtensionUIContext,
 	MarkdownMessageType,
+	PendingInput,
 	ProviderConfig,
 } from "../src/core/extensions/types.ts";
 import { KeybindingsManager, type KeyId } from "../src/core/keybindings.ts";
@@ -105,6 +106,7 @@ describe("ExtensionRunner", () => {
 		getSignal: () => undefined,
 		abort: () => {},
 		hasPendingMessages: () => false,
+		getPendingInputs: () => [],
 		shutdown: () => {},
 		getContextUsage: () => undefined,
 		compact: () => {},
@@ -537,6 +539,20 @@ describe("ExtensionRunner", () => {
 	});
 
 	describe("context creation", () => {
+		it("fails closed before binding pending input observation and delegates to the authoritative host afterwards", async () => {
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			expect(() => runner.createContext().getPendingInputs()).toThrow("Pending input observation is not bound");
+			let pending: readonly PendingInput[] = [
+				{ inputId: "owner-submission", source: "interactive", stage: "preflight", since: 123 },
+			];
+			runner.bindCore(extensionActions, { ...extensionContextActions, getPendingInputs: () => pending });
+			const ctx = runner.createContext();
+			expect(ctx.getPendingInputs()).toBe(pending);
+			pending = [];
+			expect(ctx.getPendingInputs()).toEqual([]);
+		});
+
 		it("exposes the current abort signal on ExtensionContext", async () => {
 			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
 			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);

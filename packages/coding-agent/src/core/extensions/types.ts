@@ -2324,7 +2324,7 @@ export interface ExtensionContextActions {
 	getSignal: () => AbortSignal | undefined;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
-	getPendingInputs?: () => readonly PendingInput[];
+	getPendingInputs: () => readonly PendingInput[];
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;

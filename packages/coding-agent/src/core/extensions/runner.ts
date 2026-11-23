@@ -380,7 +380,9 @@ export class ExtensionRunner {
 	private waitForIdleFn: () => Promise<void> = async () => {};
 	private abortFn: () => void = () => {};
 	private hasPendingMessagesFn: () => boolean = () => false;
-	private getPendingInputsFn: () => readonly PendingInput[] = () => [];
+	private getPendingInputsFn: () => readonly PendingInput[] = () => {
+		throw new Error("Pending input observation is not bound");
+	};
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	private compactFn: (options?: CompactOptions) => void = () => {};
 	private getSystemPromptFn: () => string = () => "";
@@ -458,7 +460,7 @@ export class ExtensionRunner {
 		this.getSignalFn = contextActions.getSignal;
 		this.abortFn = contextActions.abort;
 		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
-		this.getPendingInputsFn = contextActions.getPendingInputs ?? (() => []);
+		this.getPendingInputsFn = contextActions.getPendingInputs;
 		this.shutdownHandler = contextActions.shutdown;
 		this.getContextUsageFn = contextActions.getContextUsage;
 		this.compactFn = contextActions.compact;
