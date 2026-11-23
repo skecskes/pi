@@ -11,8 +11,9 @@ import { Agent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
 import { type AssistantMessage, createAssistantMessageEventStream, getModel } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentSession } from "../src/core/agent-session.ts";
+import { AgentSession, type PromptOptions } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { BeforeAgentStartTrigger } from "../src/core/extensions/runner.ts";
 import type {
 	ExtensionFactory,
 	InputIdentity,
@@ -166,70 +167,78 @@ describe("queued input observation", () => {
 		await firstPrompt.catch(() => {});
 	});
 
-	it.each(["steer", "followUp"] as const)(
-		"does not consume an owner's %s entry when an unrelated user message has identical text",
-		async (queue) => {
-			let releaseFirst!: () => void;
-			let firstRequest = true;
-			let firstRequestEntered = false;
-			const gate = new Promise<void>((resolve) => {
-				releaseFirst = resolve;
-			});
-			const agent = new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model: getModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: "Test", tools: [] },
-				streamFn: () => {
-					const stream = createAssistantMessageEventStream();
-					const complete = () => {
-						stream.push({ type: "start", partial: createAssistantMessage("") });
-						stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Done") });
-					};
-					if (firstRequest) {
-						firstRequest = false;
-						firstRequestEntered = true;
-						void gate.then(complete);
-					} else queueMicrotask(complete);
-					return stream;
-				},
-			});
-			agent.steeringMode = "one-at-a-time";
-			const identities: Array<InputIdentity | undefined> = [];
-			await createSession(agent, [], false, [
-				(pi) => {
-					pi.on("message_start", (event) => {
-						if (event.message.role === "user" && userTextsOf([event.message]).includes("identical"))
-							identities.push(event.input);
-					});
-				},
-			]);
-			const snapshots: string[][] = [];
-			const unsubscribe = session.subscribe((event) => {
-				if (
-					event.type === "message_start" &&
-					event.message.role === "user" &&
-					userTextsOf([event.message]).includes("identical")
-				) {
-					snapshots.push([...(queue === "steer" ? session.getSteeringMessages() : session.getFollowUpMessages())]);
-				}
-			});
-			const firstPrompt = session.prompt("First message");
-			try {
-				await vi.waitFor(() => expect(firstRequestEntered).toBe(true));
-				agent.steer({ role: "user", content: "identical", timestamp: Date.now() });
-				await session[queue]("identical");
-				releaseFirst();
-				await firstPrompt;
-				expect(snapshots).toEqual([["identical"], []]);
-				expect(userTextsOf(session.messages).filter((text) => text === "identical")).toHaveLength(2);
-				expect(identities).toEqual([undefined, { inputId: expect.any(String), source: "interactive" }]);
-			} finally {
-				releaseFirst();
-				unsubscribe();
-				await session.abort();
-				await firstPrompt.catch(() => {});
+	it.each([
+		["steer", "one-at-a-time"],
+		["steer", "all"],
+		["followUp", "one-at-a-time"],
+		["followUp", "all"],
+	] as const)("does not consume owner %s duplicates from unrelated identical text in %s mode", async (queue, mode) => {
+		let releaseFirst!: () => void;
+		let firstRequest = true;
+		let firstRequestEntered = false;
+		const gate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: getModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: "Test", tools: [] },
+			streamFn: () => {
+				const stream = createAssistantMessageEventStream();
+				const complete = () => {
+					stream.push({ type: "start", partial: createAssistantMessage("") });
+					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Done") });
+				};
+				if (firstRequest) {
+					firstRequest = false;
+					firstRequestEntered = true;
+					void gate.then(complete);
+				} else queueMicrotask(complete);
+				return stream;
+			},
+		});
+		agent.steeringMode = mode;
+		agent.followUpMode = mode;
+		const identities: Array<InputIdentity | undefined> = [];
+		await createSession(agent, [], false, [
+			(pi) => {
+				pi.on("message_start", (event) => {
+					if (event.message.role === "user" && userTextsOf([event.message]).includes("identical"))
+						identities.push(event.input);
+				});
+			},
+		]);
+		const snapshots: string[][] = [];
+		const unsubscribe = session.subscribe((event) => {
+			if (
+				event.type === "message_start" &&
+				event.message.role === "user" &&
+				userTextsOf([event.message]).includes("identical")
+			) {
+				snapshots.push([...(queue === "steer" ? session.getSteeringMessages() : session.getFollowUpMessages())]);
 			}
-		},
-	);
+		});
+		const firstPrompt = session.prompt("First message");
+		try {
+			await vi.waitFor(() => expect(firstRequestEntered).toBe(true));
+			agent.steer({ role: "user", content: "identical", timestamp: Date.now() });
+			await session[queue]("identical");
+			await session[queue]("identical");
+			const ownerInputs = session.getPendingInputs().map(({ inputId, source }) => ({ inputId, source }));
+			expect(ownerInputs).toHaveLength(2);
+			expect(ownerInputs[0]!.inputId).not.toBe(ownerInputs[1]!.inputId);
+			releaseFirst();
+			await firstPrompt;
+			expect(snapshots).toEqual([["identical", "identical"], ["identical"], []]);
+			expect(userTextsOf(session.messages).filter((text) => text === "identical")).toHaveLength(3);
+			expect(identities).toEqual([undefined, ...ownerInputs]);
+			expect(session.getPendingInputs()).toEqual([]);
+		} finally {
+			releaseFirst();
+			unsubscribe();
+			await session.abort();
+			await firstPrompt.catch(() => {});
+		}
+	});
 
 	it("removes the submitted text when the queued input is consumed", async () => {
 		const addedEvents: AddedEvent[] = [];
@@ -421,6 +430,52 @@ describe("queued input observation", () => {
 		await session.prompt("finish");
 		expect(snapshotId).not.toBe("");
 		expect(session.getPendingInputs()).toEqual([]);
+	});
+
+	it("runs later deferred owner submissions even when the first deferred preflight rejects", async () => {
+		let fired = false;
+		let deferredIds: string[] = [];
+		const consumed: string[] = [];
+		await createSession(markerCompletingAgent("finish"), [], false, [
+			(pi) => {
+				pi.on("agent_settled", async (_event, ctx) => {
+					if (fired) return;
+					fired = true;
+					await session.prompt("first deferred fails");
+					await session.prompt("later owner input");
+					deferredIds = ctx.getPendingInputs().map((input) => input.inputId);
+					expect(deferredIds).toHaveLength(2);
+				});
+				pi.on("message_start", (event) => {
+					if (event.message.role === "user" && event.input) consumed.push(event.input.inputId);
+				});
+			},
+		]);
+		// Simulate a first-submission auth/preflight failure without changing the next submission's runtime.
+		const probe = session as unknown as {
+			_preparePrompt(text: string, options?: PromptOptions): Promise<BeforeAgentStartTrigger | undefined>;
+		};
+		const prepare = probe._preparePrompt.bind(session);
+		vi.spyOn(probe, "_preparePrompt").mockImplementation((text, options) => {
+			if (text === "first deferred fails") return Promise.reject(new Error("first deferred auth failure"));
+			return prepare(text, options);
+		});
+		await expect(session.prompt("finish")).rejects.toThrow("first deferred auth failure");
+		await session.waitForIdle();
+		expect(userTextsOf(session.messages)).toEqual(["finish", "later owner input"]);
+		expect(consumed).toHaveLength(2);
+		expect(consumed[1]).toBe(deferredIds[1]);
+		expect(consumed).not.toContain(deferredIds[0]);
+		expect(session.getPendingInputs()).toEqual([]);
+		expect(
+			session.sessionManager
+				.getEntries()
+				.flatMap((entry) =>
+					entry.type === "message" && entry.message.role === "user"
+						? [contentText(entry.message.content, "")]
+						: [],
+				),
+		).toEqual(["finish", "later owner input"]);
 	});
 
 	it("cannot hide an accepted queue entry by cancelling only its snapshot", async () => {

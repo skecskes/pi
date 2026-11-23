@@ -441,6 +441,7 @@ export {
 	type RpcSessionState,
 	runPrintMode,
 	runRpcMode,
+	type SubmittedInput,
 } from "./modes/index.ts";
 // UI components for extensions
 export {
