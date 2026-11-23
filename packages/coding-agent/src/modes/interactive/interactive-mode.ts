@@ -88,6 +88,7 @@ import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionWidgetOptions,
+	InputIdentity,
 	MarkdownTransformer,
 	ProjectTrustContext,
 	UserBashEventResult,
@@ -277,7 +278,10 @@ class BuiltInHeader extends ExpandableText {
 
 type ExtensionDialogComponent = Component & { dispose?(): void };
 
+type SubmittedInput = { text: string; input: InputIdentity };
+
 type CompactionQueuedMessage = {
+	input: InputIdentity;
 	text: string;
 	mode: "steer" | "followUp";
 };
@@ -545,8 +549,8 @@ export class InteractiveMode {
 	private keybindings: KeybindingsManager;
 	private version: string;
 	private isInitialized = false;
-	private onInputCallback?: (text: string) => void;
-	private pendingUserInputs: string[] = [];
+	private onInputCallback?: (input: SubmittedInput) => void;
+	private pendingUserInputs: SubmittedInput[] = [];
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
@@ -615,6 +619,7 @@ export class InteractiveMode {
 
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
+	private flushingCompactionQueue = false;
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -1340,7 +1345,7 @@ export class InteractiveMode {
 		while (true) {
 			const userInput = await this.getUserInput();
 			try {
-				await this.session.prompt(userInput);
+				await this.session.prompt(userInput.text, { input: userInput.input });
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
@@ -2275,6 +2280,12 @@ export class InteractiveMode {
 
 	private async rebindCurrentSession(options: { renderBeforeBind?: boolean } = {}): Promise<void> {
 		const session = this.session;
+		// These accepted submissions still belong to the UI, not the outgoing Agent queue.
+		// Register their existing IDs before session_start can observe the new session.
+		const pendingIds = new Set(session.getPendingInputs().map((input) => input.inputId));
+		for (const { input } of this.pendingUserInputs) {
+			if (!pendingIds.has(input.inputId)) session.beginInput(input.source, "preflight", input.inputId);
+		}
 
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
@@ -2460,6 +2471,7 @@ export class InteractiveMode {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			},
 			hasPendingMessages: () => this.session.pendingMessageCount > 0,
+			getPendingInputs: () => this.session.getPendingInputs(),
 			shutdown: () => {
 				this.shutdownRequested = true;
 			},
@@ -3032,6 +3044,14 @@ export class InteractiveMode {
 		});
 	}
 
+	/** Copy prompt history exactly when supported, otherwise replay oldest first. */
+	private copyEditorHistory(from: EditorComponent, to: EditorComponent): void {
+		const history = from.getHistory?.();
+		if (!history) return;
+		if (to.setHistory) to.setHistory(history);
+		else for (let i = history.length - 1; i >= 0; i--) to.addToHistory?.(history[i]!);
+	}
+
 	/**
 	 * Set a custom editor component from an extension.
 	 * Pass undefined to restore the default editor.
@@ -3059,6 +3079,8 @@ export class InteractiveMode {
 
 			// Copy text from previous editor
 			newEditor.setText(currentText);
+			// Factory swaps do not carry history; copy it so up-arrow navigation survives.
+			this.copyEditorHistory(this.editor, newEditor);
 
 			// Copy appearance settings if supported
 			if (newEditor.borderColor !== undefined) {
@@ -3102,6 +3124,7 @@ export class InteractiveMode {
 		} else {
 			// Restore default editor with text from custom editor
 			this.defaultEditor.setText(currentText);
+			this.copyEditorHistory(this.editor, this.defaultEditor);
 			this.editor = this.defaultEditor;
 		}
 
@@ -3573,10 +3596,11 @@ export class InteractiveMode {
 			// First, move any pending bash components to chat
 			this.flushPendingBashComponents();
 
+			const submission = { text, input: this.session.beginInput("interactive") };
 			if (this.onInputCallback) {
-				this.onInputCallback(text);
+				this.onInputCallback(submission);
 			} else {
-				this.pendingUserInputs.push(text);
+				this.pendingUserInputs.push(submission);
 			}
 			this.editor.addToHistory?.(text);
 		};
@@ -4473,16 +4497,16 @@ export class InteractiveMode {
 		);
 	}
 
-	async getUserInput(): Promise<string> {
+	async getUserInput(): Promise<SubmittedInput> {
 		const queuedInput = this.pendingUserInputs.shift();
 		if (queuedInput !== undefined) {
 			return queuedInput;
 		}
 
 		return new Promise((resolve) => {
-			this.onInputCallback = (text: string) => {
+			this.onInputCallback = (input: SubmittedInput) => {
 				this.onInputCallback = undefined;
-				resolve(text);
+				resolve(input);
 			};
 		});
 	}
@@ -4939,14 +4963,28 @@ export class InteractiveMode {
 	 * Clears both session queue and compaction queue.
 	 */
 	private clearAllQueues(): { steering: string[]; followUp: string[] } {
-		const { steering, followUp } = this.session.clearQueue();
-		const compactionSteering = this.compactionQueuedMessages
-			.filter((msg) => msg.mode === "steer")
-			.map((msg) => msg.text);
-		const compactionFollowUp = this.compactionQueuedMessages
-			.filter((msg) => msg.mode === "followUp")
-			.map((msg) => msg.text);
+		const pending = new Map(this.session.getPendingInputs().map((input) => [input.inputId, input]));
+		// A transfer awaiting acceptance observers is already in the session queue;
+		// a consumed transfer may still be unwinding. Restore neither a second time.
+		const compaction = this.compactionQueuedMessages.filter((entry) => {
+			const input = pending.get(entry.input.inputId);
+			return input !== undefined && input.stage !== "queued";
+		});
+		const { steering, followUp } = this.session.clearQueue("restored");
+		const compactionSteering = compaction.filter((msg) => msg.mode === "steer").map((msg) => msg.text);
+		const compactionFollowUp = compaction.filter((msg) => msg.mode === "followUp").map((msg) => msg.text);
 		this.compactionQueuedMessages = [];
+		for (const entry of compaction) this.session.cancelInput(entry.input);
+		// The restored texts go back to the editor; extensions tracking queued inputs are told
+		// exactly which submissions were dropped without being consumed.
+		const runner = this.session.extensionRunner;
+		if (runner.hasHandlers("queued_input_restored")) {
+			const restored = [
+				...compaction.map(({ input, text, mode }) => ({ ...input, queue: mode, text, queuedText: text })),
+			];
+			for (const entry of restored)
+				void runner.emit({ type: "queued_input_restored", reason: "restored", ...entry });
+		}
 		return {
 			steering: [...steering, ...compactionSteering],
 			followUp: [...followUp, ...compactionFollowUp],
@@ -4998,7 +5036,12 @@ export class InteractiveMode {
 	}
 
 	private queueCompactionMessage(text: string, mode: "steer" | "followUp"): void {
-		this.compactionQueuedMessages.push({ text, mode });
+		const input = this.session.beginInput("interactive", "compaction");
+		this.compactionQueuedMessages.push({ text, mode, input });
+		const runner = this.session.extensionRunner;
+		if (runner.hasHandlers("queued_input_added")) {
+			void runner.emit({ type: "queued_input_added", queue: mode, text, queuedText: text, ...input });
+		}
 		this.editor.addToHistory?.(text);
 		this.editor.setText("");
 		this.updatePendingMessagesDisplay();
@@ -5016,81 +5059,50 @@ export class InteractiveMode {
 	}
 
 	private async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
-		if (this.compactionQueuedMessages.length === 0) {
-			return;
-		}
-
-		const queuedMessages = [...this.compactionQueuedMessages];
-		this.compactionQueuedMessages = [];
-		this.updatePendingMessagesDisplay();
-
-		const restoreQueue = (error: unknown) => {
-			this.session.clearQueue();
-			this.compactionQueuedMessages = queuedMessages;
-			this.updatePendingMessagesDisplay();
-			this.showError(
-				`Failed to send queued message${queuedMessages.length > 1 ? "s" : ""}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
-		};
-
+		if (this.flushingCompactionQueue || this.compactionQueuedMessages.length === 0) return;
+		this.flushingCompactionQueue = true;
+		const session = this.session;
 		try {
-			if (options?.willRetry) {
-				// When retry is pending, queue messages for the retry turn
-				for (const message of queuedMessages) {
-					if (this.isExtensionCommand(message.text)) {
-						await this.session.prompt(message.text);
-					} else if (message.mode === "followUp") {
-						await this.session.followUp(message.text);
-					} else {
-						await this.session.steer(message.text);
-					}
-				}
-				this.updatePendingMessagesDisplay();
-				return;
-			}
-
-			// Find first non-extension-command message to use as prompt
-			const firstPromptIndex = queuedMessages.findIndex((message) => !this.isExtensionCommand(message.text));
-			if (firstPromptIndex === -1) {
-				// All extension commands - execute them all
-				for (const message of queuedMessages) {
-					await this.session.prompt(message.text);
-				}
-				return;
-			}
-
-			// Execute any extension commands before the first prompt
-			const preCommands = queuedMessages.slice(0, firstPromptIndex);
-			const firstPrompt = queuedMessages[firstPromptIndex];
-			const rest = queuedMessages.slice(firstPromptIndex + 1);
-
-			for (const message of preCommands) {
-				await this.session.prompt(message.text);
-			}
-
-			// Start a prompt when idle, or queue it into a run still finishing compaction.
-			const promptPromise = this.session
-				.prompt(firstPrompt.text, { streamingBehavior: firstPrompt.mode })
-				.catch((error) => {
-					restoreQueue(error);
-				});
-
-			// Queue remaining messages
-			for (const message of rest) {
-				if (this.isExtensionCommand(message.text)) {
-					await this.session.prompt(message.text);
+			for (const message of [...this.compactionQueuedMessages]) {
+				if (this.session !== session) return;
+				if (!this.compactionQueuedMessages.includes(message)) continue;
+				if (this.isExtensionCommand(message.text) || !options?.willRetry) {
+					// Wait for acceptance, not the model response. Later messages can then join
+					// the run without losing their identities or restoring accepted messages on error.
+					await new Promise<void>((resolve, reject) => {
+						let accepted = false;
+						void session
+							.prompt(message.text, {
+								input: message.input,
+								streamingBehavior: message.mode,
+								preflightResult: () => {
+									accepted = true;
+									resolve();
+								},
+							})
+							.then(resolve, (error: unknown) => {
+								if (accepted) this.showError(error instanceof Error ? error.message : String(error));
+								else reject(error);
+							});
+					});
 				} else if (message.mode === "followUp") {
-					await this.session.followUp(message.text);
+					await session.followUp(message.text, undefined, { input: message.input });
 				} else {
-					await this.session.steer(message.text);
+					await session.steer(message.text, undefined, { input: message.input });
 				}
+				// The entry remains restorable during asynchronous preflight. A dequeue may
+				// already have removed it and cancelled its ID; never recreate it afterward.
+				const index = this.compactionQueuedMessages.indexOf(message);
+				if (index !== -1) this.compactionQueuedMessages.splice(index, 1);
+				this.updatePendingMessagesDisplay();
 			}
-			this.updatePendingMessagesDisplay();
-			void promptPromise;
 		} catch (error) {
-			restoreQueue(error);
+			// Only the unaccepted suffix is still here. Do not clear unrelated session
+			// queues or replay the prefix that already entered the run.
+			this.showError(`Failed to send queued message: ${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			this.flushingCompactionQueue = false;
+			this.updatePendingMessagesDisplay();
 		}
 	}
 
