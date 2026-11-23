@@ -588,8 +588,8 @@ export class InteractiveMode {
 	private isInitialized = false;
 	private onInputCallback?: (input: SubmittedInput) => void;
 	private pendingUserInputs: SubmittedInput[] = [];
-	/** Owner `!`/`!!` command still awaiting interception or execution; follows session replacement. */
-	private ownerBashInput: InputIdentity | undefined;
+	/** Owner `!`/`!!` commands still awaiting interception or execution; they follow session replacement. */
+	private readonly ownerBashInputs = new Set<InputIdentity>();
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
@@ -2307,9 +2307,7 @@ export class InteractiveMode {
 		// These accepted submissions still belong to the UI, not the outgoing Agent queue.
 		// Register their existing IDs before session_start can observe the new session.
 		const pendingIds = new Set(session.getPendingInputs().map((input) => input.inputId));
-		const owned = this.pendingUserInputs.map(({ input }) => input);
-		if (this.ownerBashInput) owned.push(this.ownerBashInput);
-		for (const input of owned) {
+		for (const input of [...this.pendingUserInputs.map(({ input }) => input), ...this.ownerBashInputs]) {
 			if (!pendingIds.has(input.inputId)) session.beginInput(input.source, "preflight", input.inputId);
 		}
 
@@ -3599,12 +3597,12 @@ export class InteractiveMode {
 					this.editor.addToHistory?.(text);
 					const session = this.session;
 					const input = session.beginInput("interactive");
-					this.ownerBashInput = input;
+					this.ownerBashInputs.add(input);
 					try {
 						await this.handleBashCommand(command, isExcluded);
 					} finally {
 						// A session replacement during interception moved this reservation to the new session.
-						this.ownerBashInput = undefined;
+						this.ownerBashInputs.delete(input);
 						session.cancelInput(input);
 						this.session.cancelInput(input);
 					}
@@ -5028,7 +5026,12 @@ export class InteractiveMode {
 		const compaction = this.compactionQueuedMessages.filter((entry) => this.session.cancelInput(entry.input));
 		const compactionSteering = compaction.filter((msg) => msg.mode === "steer").map((msg) => msg.text);
 		const compactionFollowUp = compaction.filter((msg) => msg.mode === "followUp").map((msg) => msg.text);
-		this.compactionQueuedMessages = [];
+		// A refused entry belongs to a starting run. Keep it visible until that run accepts it, so a
+		// failed preparation leaves it visible and removable instead of neither sent nor restored.
+		const pending = new Set(this.session.getPendingInputs().map((input) => input.inputId));
+		this.compactionQueuedMessages = this.compactionQueuedMessages.filter(
+			(entry) => !compaction.includes(entry) && pending.has(entry.input.inputId),
+		);
 		// The restored texts go back to the editor; extensions tracking queued inputs are told
 		// exactly which submissions were dropped without being consumed.
 		const runner = this.session.extensionRunner;

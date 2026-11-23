@@ -2229,17 +2229,30 @@ export class AgentSession {
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		const input = options?.input ?? this.beginInput(options?.source ?? "interactive");
 		if (this._isEmittingAgentSettled) {
-			const run = async () => await this.prompt(text, { ...options, input });
 			const onDeferred = options?.onDeferred;
-			if (onDeferred) {
-				onDeferred(
-					new Promise<void>((resolve, reject) => {
-						this._deferredSettledActions.push(async () => await run().then(resolve, reject));
-					}),
-				);
-			} else {
-				this._deferredSettledActions.push(run);
+			if (!onDeferred) {
+				this._deferredSettledActions.push(async () => await this.prompt(text, { ...options, input }));
+				return;
 			}
+			onDeferred(
+				new Promise<void>((resolve, reject) => {
+					this._deferredSettledActions.push(async () => {
+						// Another settling run may defer it again; hand the outcome on so it settles
+						// only when the submission itself is accepted or fails.
+						let deferredAgain = false;
+						const nested = (outcome: Promise<void>) => {
+							deferredAgain = true;
+							outcome.then(resolve, reject);
+						};
+						try {
+							await this.prompt(text, { ...options, input, onDeferred: nested });
+							if (!deferredAgain) resolve();
+						} catch (error) {
+							reject(error);
+						}
+					});
+				}),
+			);
 			return;
 		}
 		const pending = this._pendingInputs.get(input.inputId);
