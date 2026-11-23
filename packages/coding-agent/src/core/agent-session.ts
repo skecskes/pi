@@ -1164,8 +1164,18 @@ export class AgentSession {
 
 		const deferred = this._deferredSettledActions.splice(0);
 		if (deferred.length > 0) {
+			const errors: unknown[] = [];
 			try {
-				for (const action of deferred) await action();
+				// Each action owns a separate accepted submission. One preflight failure must
+				// not skip the remaining actions and leave their reservations stranded.
+				for (const action of deferred) {
+					try {
+						await action();
+					} catch (error) {
+						errors.push(error);
+					}
+				}
+				if (errors.length > 0) throw errors[0];
 			} finally {
 				this._resolveIdleWaitIfIdle();
 			}
@@ -1977,17 +1987,25 @@ export class AgentSession {
 	): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
-		let messages: AgentMessage[];
+		let messages: AgentMessage[] | undefined;
 		try {
-			messages = await this._prepareRun(trigger, input);
-			if (input && !this._pendingInputs.has(input.inputId))
-				throw new Error("Input was cancelled before starting a run");
-		} catch (error) {
-			this._isAgentRunActive = false;
-			this._flushPendingBashMessages();
-			this._flushPendingCustomMessages();
-			this._resolveIdleWaitIfIdle();
-			throw error;
+			const prepared = await this._prepareRun(trigger, input);
+			// A dequeue while preparation awaited restores the input, not a failed run.
+			// Commit next-turn context and loadout only after the last asynchronous boundary.
+			if (input && !this._pendingInputs.has(input.inputId)) return;
+			const updateMessage = this._preparePromptAndToolLoadout(prepared.systemPromptOptions);
+			prepared.messages.splice(1, 0, ...this._pendingNextTurnMessages);
+			this._pendingNextTurnMessages = [];
+			this._runSystemPromptOptions = prepared.systemPromptOptions;
+			if (updateMessage) prepared.messages.unshift(updateMessage);
+			messages = prepared.messages;
+		} finally {
+			if (!messages) {
+				this._isAgentRunActive = false;
+				this._flushPendingBashMessages();
+				this._flushPendingCustomMessages();
+				this._resolveIdleWaitIfIdle();
+			}
 		}
 		// Messages held while the run was starting go before its starting messages, as they would
 		// have while idle. No run exists yet, so they cannot split a tool call from its result.
@@ -2025,11 +2043,13 @@ export class AgentSession {
 
 	/**
 	 * Prepare a run and return its starting messages: compact first when needed, emit
-	 * before_agent_start, apply the run's prompt options and tool loadout, and build the starting
-	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
-	 * system patch first when the prompt changed.
+	 * before_agent_start and normalize the starting and handler messages. The caller commits
+	 * nextTurn context, prompt options and tool loadout after checking that input is still pending.
 	 */
-	private async _prepareRun(trigger: BeforeAgentStartTrigger, input?: InputIdentity): Promise<AgentMessage[]> {
+	private async _prepareRun(
+		trigger: BeforeAgentStartTrigger,
+		input?: InputIdentity,
+	): Promise<{ messages: AgentMessage[]; systemPromptOptions: NormalizedBuildSystemPromptOptions }> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -2064,9 +2084,6 @@ export class AgentSession {
 			if (input) this._messageInputs.set(message, input);
 			messages.push(message);
 		}
-		// Inject any pending "nextTurn" messages as context alongside the starting message
-		messages.push(...this._pendingNextTurnMessages);
-		this._pendingNextTurnMessages = [];
 		for (const msg of result.messages) {
 			messages.push({
 				role: "custom",
@@ -2078,10 +2095,7 @@ export class AgentSession {
 				timestamp: Date.now(),
 			});
 		}
-		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions);
-		this._runSystemPromptOptions = result.systemPromptOptions;
-		if (updateMessage) messages.unshift(updateMessage);
-		return messages;
+		return { messages, systemPromptOptions: result.systemPromptOptions };
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
@@ -2268,6 +2282,7 @@ export class AgentSession {
 			preflightResult?.("handled");
 			return undefined;
 		}
+		if (options?.input && !this._pendingInputs.has(options.input.inputId)) return undefined;
 		const { text: currentText, images: currentImages } = processedInput;
 
 		// Expand skill commands (/skill:name args) and prompt templates (/template args)

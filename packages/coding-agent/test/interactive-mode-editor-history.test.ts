@@ -14,6 +14,7 @@ import {
 } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { InMemoryCodingAgentModelsStore } from "../src/core/models-store.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import type { ExtensionFactory } from "../src/index.ts";
 import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
@@ -44,6 +45,7 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		const modelRuntime = await ModelRuntime.create({
 			credentials: authStorage,
 			modelsPath: join(tempDir, "models.json"),
+			modelsStore: new InMemoryCodingAgentModelsStore(),
 		});
 		const editors: CustomEditor[] = [];
 		const instances: object[] = [];
@@ -115,6 +117,39 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		await mode.init();
 		return { runtime, terminal, editors, instances, mode };
 	}
+
+	it("holds an owner bash command before awaited interception and releases it after recording the result", async () => {
+		let release!: () => void;
+		let entered = false;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { runtime, editors } = await createRuntime((pi) => {
+			pi.on("user_bash", async (_event, ctx) => {
+				entered = true;
+				expect(ctx.getPendingInputs()).toMatchObject([{ source: "interactive", stage: "preflight" }]);
+				await gate;
+				return { result: { output: "owner output\n", exitCode: 0, cancelled: false, truncated: false } };
+			});
+		});
+		const command = editors.at(-1)!.onSubmit!("!offline owner command");
+		try {
+			expect(runtime.session.getPendingInputs()).toMatchObject([{ source: "interactive", stage: "preflight" }]);
+			await vi.waitFor(() => expect(entered).toBe(true));
+			release();
+			await command;
+			expect(runtime.session.getPendingInputs()).toEqual([]);
+			expect(runtime.session.messages.filter((message) => message.role === "user")).toEqual([]);
+			expect(
+				runtime.session.sessionManager
+					.getEntries()
+					.filter((entry) => entry.type === "message" && entry.message.role === "bashExecution"),
+			).toMatchObject([{ message: { output: "owner output\n", command: "offline owner command" } }]);
+		} finally {
+			release();
+			await command;
+		}
+	});
 
 	it("preserves a not-yet-drained owner submission through session replacement", async () => {
 		const startSnapshots: string[][] = [];
@@ -284,6 +319,119 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		} finally {
 			release();
 			await flush;
+		}
+	});
+
+	it.each(["steer", "followUp"] as const)(
+		"drains a re-entrant compaction flush that adds a later %s input during a slow hook",
+		async (queue) => {
+			let release!: () => void;
+			let entered = false;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const consumed: string[] = [];
+			const { runtime, mode } = await createRuntime((pi) => {
+				pi.on("input", async (event) => {
+					if (event.text === "slow first") {
+						entered = true;
+						await gate;
+					}
+				});
+				pi.on("message_start", (event) => {
+					if (event.message.role === "user" && event.input) consumed.push(event.input.inputId);
+				});
+			});
+			const probe = mode as unknown as {
+				queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+				flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+			};
+			probe.queueCompactionMessage("slow first", "steer");
+			const flush = probe.flushCompactionQueue({ willRetry: false });
+			try {
+				await vi.waitFor(() => expect(entered).toBe(true));
+				// onSubmit and a second compaction_end take these same paths while the first flush awaits.
+				probe.queueCompactionMessage("late second", queue);
+				const ids = runtime.session.getPendingInputs().map((input) => input.inputId);
+				await probe.flushCompactionQueue({ willRetry: false });
+				release();
+				await flush;
+				await vi.waitFor(() => expect(consumed).toEqual(ids));
+				await runtime.session.waitForIdle();
+				const saved = SessionManager.open(runtime.session.sessionFile!).getEntries();
+				expect(
+					saved.flatMap((entry) =>
+						entry.type === "message" && entry.message.role === "user"
+							? [contentText(entry.message.content, "")]
+							: [],
+					),
+				).toEqual(["slow first", "late second"]);
+				expect(runtime.session.getPendingInputs()).toEqual([]);
+			} finally {
+				release();
+				await flush;
+			}
+		},
+	);
+
+	it("keeps nextTurn context and run options when an owner restores a transfer during before_agent_start", async () => {
+		let release!: () => void;
+		let entered = false;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { runtime, mode, editors } = await createRuntime((pi) => {
+			pi.on("before_agent_start", async (event) => {
+				if (entered) return;
+				entered = true;
+				event.systemPromptOptions.forceSystemPrompt = "Cancelled run only";
+				event.systemPromptOptions.selectedTools = [];
+				await gate;
+			});
+		});
+		const session = runtime.session;
+		const tools = session.getActiveToolNames();
+		const systemPrompt = session.systemPrompt;
+		const errors = vi.spyOn(mode, "showError");
+		await session.sendCustomMessage(
+			{ customType: "retained-next-turn", content: "Keep this exact context", display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		const probe = mode as unknown as {
+			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+			flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
+			restoreQueuedMessagesToEditor(): number;
+		};
+		probe.queueCompactionMessage("restore this owner input", "steer");
+		const flush = probe.flushCompactionQueue({ willRetry: false });
+		try {
+			await vi.waitFor(() => expect(entered).toBe(true));
+			expect(probe.restoreQueuedMessagesToEditor()).toBe(1);
+			expect(editors.at(-1)!.getText()).toBe("restore this owner input");
+			release();
+			await flush;
+			await session.waitForIdle();
+			expect(session.getPendingInputs()).toEqual([]);
+			expect(session.messages.filter((message) => message.role === "user")).toEqual([]);
+			expect(session.systemPrompt).toBe(systemPrompt);
+			expect(session.getActiveToolNames()).toEqual(tools);
+			expect(errors).not.toHaveBeenCalled();
+			await session.prompt("next owner prompt");
+			const saved = SessionManager.open(session.sessionFile!).getEntries();
+			expect(
+				saved.filter((entry) => entry.type === "custom_message" && entry.customType === "retained-next-turn"),
+			).toMatchObject([{ content: "Keep this exact context", display: false }]);
+			expect(
+				saved.flatMap((entry) =>
+					entry.type === "message" && entry.message.role === "user"
+						? [contentText(entry.message.content, "")]
+						: [],
+				),
+			).toEqual(["next owner prompt"]);
+		} finally {
+			release();
+			await flush;
+			errors.mockRestore();
 		}
 	});
 

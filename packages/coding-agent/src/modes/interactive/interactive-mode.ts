@@ -278,7 +278,8 @@ class BuiltInHeader extends ExpandableText {
 
 type ExtensionDialogComponent = Component & { dispose?(): void };
 
-type SubmittedInput = { text: string; input: InputIdentity };
+/** Accepted interactive text and the submission identity to pass to AgentSession.prompt(). */
+export type SubmittedInput = { text: string; input: InputIdentity };
 
 type CompactionQueuedMessage = {
 	input: InputIdentity;
@@ -3562,7 +3563,13 @@ export class InteractiveMode {
 						return;
 					}
 					this.editor.addToHistory?.(text);
-					await this.handleBashCommand(command, isExcluded);
+					const session = this.session;
+					const input = session.beginInput("interactive");
+					try {
+						await this.handleBashCommand(command, isExcluded);
+					} finally {
+						session.cancelInput(input);
+					}
 					this.isBashMode = false;
 					this.updateEditorBorderColor();
 					return;
@@ -5063,9 +5070,11 @@ export class InteractiveMode {
 		this.flushingCompactionQueue = true;
 		const session = this.session;
 		try {
-			for (const message of [...this.compactionQueuedMessages]) {
+			// Compaction can finish again while acceptance awaits a hook. Drain the live
+			// queue so that re-entrant flush requests do not strand entries added meanwhile.
+			while (this.compactionQueuedMessages.length > 0) {
 				if (this.session !== session) return;
-				if (!this.compactionQueuedMessages.includes(message)) continue;
+				const message = this.compactionQueuedMessages[0]!;
 				if (this.isExtensionCommand(message.text) || !options?.willRetry) {
 					// Wait for acceptance, not the model response. Later messages can then join
 					// the run without losing their identities or restoring accepted messages on error.
@@ -7278,7 +7287,9 @@ export class InteractiveMode {
 				result.fullOutputPath,
 			);
 
-			// Record the result in session
+			// If the agent started streaming while interception awaited, an owner bash result
+			// records in order here. recordBashResult itself defers into the pending queue
+			// when a run is active, so interception results are never persisted out of order.
 			this.session.recordBashResult(command, result, { excludeFromContext });
 			this.bashComponent = undefined;
 			this.ui.requestRender();
