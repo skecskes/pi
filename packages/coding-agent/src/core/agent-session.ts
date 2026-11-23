@@ -342,6 +342,12 @@ export interface PromptOptions {
 	input?: InputIdentity;
 	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
 	preflightResult?: (disposition: PromptDisposition) => void;
+	/**
+	 * Internal hook for a caller that must observe a submission deferred while agent_settled handlers
+	 * run. It receives the deferred submission's eventual outcome and then owns its error, instead of
+	 * the caller of the settling run. prompt() itself still resolves at deferral.
+	 */
+	onDeferred?: (outcome: Promise<void>) => void;
 }
 
 /** Options for model/thinking mutations. */
@@ -475,6 +481,8 @@ export class AgentSession {
 	private _abortDuringBeforeSettle = false;
 	private _isEmittingAgentSettled = false;
 	private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
+	/** Input whose run is starting or running; it can no longer be withdrawn by the UI. */
+	private _startingInputId: string | undefined;
 
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
@@ -1175,7 +1183,11 @@ export class AgentSession {
 						errors.push(error);
 					}
 				}
-				if (errors.length > 0) throw errors[0];
+				if (errors.length === 1) throw errors[0];
+				if (errors.length > 1) {
+					const messages = errors.map((error) => (error instanceof Error ? error.message : String(error)));
+					throw new AggregateError(errors, `${errors.length} deferred submissions failed: ${messages.join("; ")}`);
+				}
 			} finally {
 				this._resolveIdleWaitIfIdle();
 			}
@@ -1987,25 +1999,26 @@ export class AgentSession {
 	): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
-		let messages: AgentMessage[] | undefined;
+		// Other submissions now queue into this run, so its starting input can no longer be withdrawn.
+		this._startingInputId = input?.inputId;
+		let messages: AgentMessage[];
 		try {
 			const prepared = await this._prepareRun(trigger, input);
-			// A dequeue while preparation awaited restores the input, not a failed run.
-			// Commit next-turn context and loadout only after the last asynchronous boundary.
-			if (input && !this._pendingInputs.has(input.inputId)) return;
+			// Commit next-turn context and loadout only after the last asynchronous boundary,
+			// so a failed preparation does not consume them.
 			const updateMessage = this._preparePromptAndToolLoadout(prepared.systemPromptOptions);
 			prepared.messages.splice(1, 0, ...this._pendingNextTurnMessages);
 			this._pendingNextTurnMessages = [];
 			this._runSystemPromptOptions = prepared.systemPromptOptions;
 			if (updateMessage) prepared.messages.unshift(updateMessage);
 			messages = prepared.messages;
-		} finally {
-			if (!messages) {
-				this._isAgentRunActive = false;
-				this._flushPendingBashMessages();
-				this._flushPendingCustomMessages();
-				this._resolveIdleWaitIfIdle();
-			}
+		} catch (error) {
+			this._isAgentRunActive = false;
+			this._startingInputId = undefined;
+			this._flushPendingBashMessages();
+			this._flushPendingCustomMessages();
+			this._resolveIdleWaitIfIdle();
+			throw error;
 		}
 		// Messages held while the run was starting go before its starting messages, as they would
 		// have while idle. No run exists yet, so they cannot split a tool call from its result.
@@ -2033,6 +2046,7 @@ export class AgentSession {
 			}
 		} finally {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
+			this._startingInputId = undefined;
 			this._failedResponse = undefined;
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
@@ -2044,7 +2058,7 @@ export class AgentSession {
 	/**
 	 * Prepare a run and return its starting messages: compact first when needed, emit
 	 * before_agent_start and normalize the starting and handler messages. The caller commits
-	 * nextTurn context, prompt options and tool loadout after checking that input is still pending.
+	 * nextTurn context, prompt options and tool loadout once preparation succeeds.
 	 */
 	private async _prepareRun(
 		trigger: BeforeAgentStartTrigger,
@@ -2215,7 +2229,17 @@ export class AgentSession {
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		const input = options?.input ?? this.beginInput(options?.source ?? "interactive");
 		if (this._isEmittingAgentSettled) {
-			this._deferredSettledActions.push(async () => await this.prompt(text, { ...options, input }));
+			const run = async () => await this.prompt(text, { ...options, input });
+			const onDeferred = options?.onDeferred;
+			if (onDeferred) {
+				onDeferred(
+					new Promise<void>((resolve, reject) => {
+						this._deferredSettledActions.push(async () => await run().then(resolve, reject));
+					}),
+				);
+			} else {
+				this._deferredSettledActions.push(run);
+			}
 			return;
 		}
 		const pending = this._pendingInputs.get(input.inputId);
@@ -2282,6 +2306,8 @@ export class AgentSession {
 			preflightResult?.("handled");
 			return undefined;
 		}
+		// Interactive mode withdrew this input during its hooks. It resolves without a disposition;
+		// in-tree only interactive mode withdraws inputs, so RPC never waits on this path.
 		if (options?.input && !this._pendingInputs.has(options.input.inputId)) return undefined;
 		const { text: currentText, images: currentImages } = processedInput;
 
@@ -2735,11 +2761,17 @@ export class AgentSession {
 		return input;
 	}
 
-	/** Remove an interactive submission that was restored without reaching an Agent queue. */
-	cancelInput(input: InputIdentity): void {
-		if (this._pendingInputs.get(input.inputId)?.stage === "queued")
-			throw new Error("Use clearQueue to remove an accepted queue entry");
+	/**
+	 * Withdraw an interactive submission that has neither reached an Agent queue nor started a run.
+	 * Returns whether it was withdrawn. A starting run's input cannot be withdrawn: other
+	 * submissions may already be queued into that run, as in Pi 1.6.0.
+	 */
+	cancelInput(input: InputIdentity): boolean {
+		const pending = this._pendingInputs.get(input.inputId);
+		if (pending?.stage === "queued") throw new Error("Use clearQueue to remove an accepted queue entry");
+		if (!pending || this._startingInputId === input.inputId) return false;
 		this._pendingInputs.delete(input.inputId);
+		return true;
 	}
 
 	/** Current submission state, independent of asynchronous notification order. */

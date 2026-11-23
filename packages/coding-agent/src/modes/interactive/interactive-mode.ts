@@ -552,6 +552,8 @@ export class InteractiveMode {
 	private isInitialized = false;
 	private onInputCallback?: (input: SubmittedInput) => void;
 	private pendingUserInputs: SubmittedInput[] = [];
+	/** Owner `!`/`!!` command still awaiting interception or execution; follows session replacement. */
+	private ownerBashInput: InputIdentity | undefined;
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
@@ -2195,7 +2197,7 @@ export class InteractiveMode {
 						this.editor.setText(result.editorText);
 					}
 					this.showStatus("Navigated to selected point");
-					void this.flushCompactionQueue({ willRetry: false });
+					void this.flushCompactionQueue();
 					return { cancelled: false };
 				},
 				switchSession: async (sessionPath, options) => {
@@ -2284,7 +2286,9 @@ export class InteractiveMode {
 		// These accepted submissions still belong to the UI, not the outgoing Agent queue.
 		// Register their existing IDs before session_start can observe the new session.
 		const pendingIds = new Set(session.getPendingInputs().map((input) => input.inputId));
-		for (const { input } of this.pendingUserInputs) {
+		const owned = this.pendingUserInputs.map(({ input }) => input);
+		if (this.ownerBashInput) owned.push(this.ownerBashInput);
+		for (const input of owned) {
 			if (!pendingIds.has(input.inputId)) session.beginInput(input.source, "preflight", input.inputId);
 		}
 
@@ -3565,10 +3569,14 @@ export class InteractiveMode {
 					this.editor.addToHistory?.(text);
 					const session = this.session;
 					const input = session.beginInput("interactive");
+					this.ownerBashInput = input;
 					try {
 						await this.handleBashCommand(command, isExcluded);
 					} finally {
+						// A session replacement during interception moved this reservation to the new session.
+						this.ownerBashInput = undefined;
 						session.cancelInput(input);
+						this.session.cancelInput(input);
 					}
 					this.isBashMode = false;
 					this.updateEditorBorderColor();
@@ -3955,7 +3963,7 @@ export class InteractiveMode {
 						this.chatContainer.addChild(new ThemedText(() => theme.fg("error", errorMessage), 1, 0));
 					}
 				}
-				void this.flushCompactionQueue({ willRetry: event.willRetry });
+				void this.flushCompactionQueue();
 				this.ui.requestRender();
 				break;
 			}
@@ -4970,18 +4978,13 @@ export class InteractiveMode {
 	 * Clears both session queue and compaction queue.
 	 */
 	private clearAllQueues(): { steering: string[]; followUp: string[] } {
-		const pending = new Map(this.session.getPendingInputs().map((input) => [input.inputId, input]));
-		// A transfer awaiting acceptance observers is already in the session queue;
-		// a consumed transfer may still be unwinding. Restore neither a second time.
-		const compaction = this.compactionQueuedMessages.filter((entry) => {
-			const input = pending.get(entry.input.inputId);
-			return input !== undefined && input.stage !== "queued";
-		});
 		const { steering, followUp } = this.session.clearQueue("restored");
+		// clearQueue already restored transfers that reached a session queue. Restore the rest only
+		// when withdrawn: a transfer whose run is starting, or that was consumed, is no longer editable.
+		const compaction = this.compactionQueuedMessages.filter((entry) => this.session.cancelInput(entry.input));
 		const compactionSteering = compaction.filter((msg) => msg.mode === "steer").map((msg) => msg.text);
 		const compactionFollowUp = compaction.filter((msg) => msg.mode === "followUp").map((msg) => msg.text);
 		this.compactionQueuedMessages = [];
-		for (const entry of compaction) this.session.cancelInput(entry.input);
 		// The restored texts go back to the editor; extensions tracking queued inputs are told
 		// exactly which submissions were dropped without being consumed.
 		const runner = this.session.extensionRunner;
@@ -5065,7 +5068,7 @@ export class InteractiveMode {
 		return !!extensionRunner.getCommand(commandName);
 	}
 
-	private async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+	private async flushCompactionQueue(): Promise<void> {
 		if (this.flushingCompactionQueue || this.compactionQueuedMessages.length === 0) return;
 		this.flushingCompactionQueue = true;
 		const session = this.session;
@@ -5075,30 +5078,36 @@ export class InteractiveMode {
 			while (this.compactionQueuedMessages.length > 0) {
 				if (this.session !== session) return;
 				const message = this.compactionQueuedMessages[0]!;
-				if (this.isExtensionCommand(message.text) || !options?.willRetry) {
-					// Wait for acceptance, not the model response. Later messages can then join
-					// the run without losing their identities or restoring accepted messages on error.
-					await new Promise<void>((resolve, reject) => {
-						let accepted = false;
-						void session
-							.prompt(message.text, {
-								input: message.input,
-								streamingBehavior: message.mode,
-								preflightResult: () => {
-									accepted = true;
-									resolve();
-								},
-							})
-							.then(resolve, (error: unknown) => {
-								if (accepted) this.showError(error instanceof Error ? error.message : String(error));
-								else reject(error);
-							});
-					});
-				} else if (message.mode === "followUp") {
-					await session.followUp(message.text, undefined, { input: message.input });
-				} else {
-					await session.steer(message.text, undefined, { input: message.input });
-				}
+				// Wait for acceptance, not the model response. Later messages can then join the run
+				// without losing their identities or restoring accepted messages on error. prompt()
+				// re-checks streaming after input hooks: a retry run that ended meanwhile is replaced
+				// by a new run instead of leaving the transfer in an idle queue.
+				await new Promise<void>((resolve, reject) => {
+					let accepted = false;
+					let deferred = false;
+					const fail = (error: unknown) => {
+						if (accepted) this.showError(error instanceof Error ? error.message : String(error));
+						else reject(error);
+					};
+					void session
+						.prompt(message.text, {
+							input: message.input,
+							streamingBehavior: message.mode,
+							preflightResult: () => {
+								accepted = true;
+								resolve();
+							},
+							// Deferral during agent_settled is not acceptance: the entry stays visible
+							// and restorable until the deferred submission is accepted or fails.
+							onDeferred: (outcome) => {
+								deferred = true;
+								outcome.then(resolve, fail);
+							},
+						})
+						.then(() => {
+							if (!deferred) resolve();
+						}, fail);
+				});
 				// The entry remains restorable during asynchronous preflight. A dequeue may
 				// already have removed it and cancelled its ID; never recreate it afterward.
 				const index = this.compactionQueuedMessages.indexOf(message);
@@ -5930,7 +5939,7 @@ export class InteractiveMode {
 							this.editor.setText(result.editorText);
 						}
 						this.showStatus("Navigated to selected point");
-						void this.flushCompactionQueue({ willRetry: false });
+						void this.flushCompactionQueue();
 					} catch (error) {
 						this.showError(error instanceof Error ? error.message : String(error));
 					} finally {

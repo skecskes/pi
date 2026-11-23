@@ -478,6 +478,44 @@ describe("queued input observation", () => {
 		).toEqual(["finish", "later owner input"]);
 	});
 
+	it("reports every failed deferred submission and still runs the later one", async () => {
+		let fired = false;
+		await createSession(markerCompletingAgent("finish"), [], false, [
+			(pi) => {
+				pi.on("agent_settled", async () => {
+					if (fired) return;
+					fired = true;
+					await session.prompt("first fails");
+					await session.prompt("second fails");
+					await session.prompt("later owner input");
+				});
+			},
+		]);
+		const probe = session as unknown as {
+			_preparePrompt(text: string, options?: PromptOptions): Promise<BeforeAgentStartTrigger | undefined>;
+		};
+		const prepare = probe._preparePrompt.bind(session);
+		vi.spyOn(probe, "_preparePrompt").mockImplementation((text, options) => {
+			if (text.endsWith("fails")) return Promise.reject(new Error(`${text} failure`));
+			return prepare(text, options);
+		});
+		const error = await session.prompt("finish").then(
+			() => undefined,
+			(failure: unknown) => failure,
+		);
+		await session.waitForIdle();
+		expect(error).toBeInstanceOf(AggregateError);
+		expect((error as AggregateError).errors.map((failure: Error) => failure.message)).toEqual([
+			"first fails failure",
+			"second fails failure",
+		]);
+		expect((error as AggregateError).message).toBe(
+			"2 deferred submissions failed: first fails failure; second fails failure",
+		);
+		expect(userTextsOf(session.messages)).toEqual(["finish", "later owner input"]);
+		expect(session.getPendingInputs()).toEqual([]);
+	});
+
 	it("cannot hide an accepted queue entry by cancelling only its snapshot", async () => {
 		await createSession(markerCompletingAgent("not delivered"), []);
 		await session.steer("queued");
@@ -521,7 +559,7 @@ describe("InteractiveMode queued-input observation", () => {
 				session: {
 					getQueuedSubmittedTexts: () => overrides.submitted ?? { steering: [], followUp: [] },
 					beginInput: () => ({ inputId: "new-compaction-input", source: "interactive" as const }),
-					cancelInput: vi.fn(),
+					cancelInput: vi.fn(() => true),
 					getPendingInputs: () =>
 						(overrides.compaction ?? []).map((entry) => ({
 							...entry.input,
