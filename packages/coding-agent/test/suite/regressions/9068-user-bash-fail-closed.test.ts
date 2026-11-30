@@ -123,6 +123,7 @@ type InteractiveBashContext = {
 	chatContainer: { addChild(component: unknown): void };
 	pendingMessagesContainer: { addChild(component: unknown): void };
 	pendingBashComponents: unknown[];
+	ownerBashInputs: Set<unknown>;
 	isBashMode: boolean;
 	handleBashCommand(command: string, excludeFromContext?: boolean): Promise<void>;
 	showError(message: string): void;
@@ -245,6 +246,7 @@ describe("Interactive user_bash failure handling (#9068)", () => {
 			chatContainer: { addChild: vi.fn() },
 			pendingMessagesContainer: { addChild: vi.fn() },
 			pendingBashComponents: [],
+			ownerBashInputs: new Set(),
 			isBashMode: true,
 			handleBashCommand: interactiveModePrototype.handleBashCommand,
 			showError: vi.fn(),

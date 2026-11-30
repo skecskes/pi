@@ -969,25 +969,13 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		expect(editors.at(-1)).not.toBe(previous);
 		expect(editors.at(-1)!.getHistory()).toEqual(expected);
 		expect((await runtime.switchSession(originalFile)).cancelled).toBe(false);
-		// Pi 1.6.0 re-adds nonconsecutive history entries on render. Preserve that
-		// stock behavior, but do not add any further duplicates from editor swaps.
-		expect(editors.at(-1)!.getHistory()).toEqual([
-			"second owner prompt",
-			"first owner prompt",
-			"/session",
-			"second owner prompt",
-			"first owner prompt",
-		]);
+		// Since Pi 1.6.1, rendering a session moves its prompts that are already in
+		// history to the most recent position instead of adding them again. Editor
+		// swaps must not add any duplicates on top of that.
+		expect(editors.at(-1)!.getHistory()).toEqual(["second owner prompt", "first owner prompt", "/session"]);
 		const secondUser = runtime.session.getUserMessagesForForking()[1]!;
 		expect((await runtime.fork(secondUser.entryId)).cancelled).toBe(false);
-		expect(editors.at(-1)!.getHistory()).toEqual([
-			"first owner prompt",
-			"second owner prompt",
-			"first owner prompt",
-			"/session",
-			"second owner prompt",
-			"first owner prompt",
-		]);
+		expect(editors.at(-1)!.getHistory()).toEqual(["first owner prompt", "second owner prompt", "/session"]);
 		expect(instances).toHaveLength(4);
 		expect(new Set(instances).size).toBe(4);
 		expect(new Set(editors).size).toBe(4);
