@@ -396,6 +396,81 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		}
 	});
 
+	for (const queue of ["steer", "followUp"] as const) {
+		it(`a throwing queue_update subscriber cannot make a committed ${queue} transfer deliver twice`, async () => {
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let runEntered = false;
+			const delivered: Array<string | undefined> = [];
+			const { runtime, mode } = await createRuntime((pi) => {
+				pi.on("message_start", (event) => {
+					if (event.message.role === "user" && contentText(event.message.content, "") === "transfer")
+						delivered.push(event.input?.inputId);
+				});
+				pi.on("before_agent_start", async () => {
+					if (runEntered) return;
+					runEntered = true;
+					await gate;
+				});
+			});
+			const probe = mode as unknown as {
+				queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+				flushCompactionQueue(): Promise<void>;
+				getAllQueuedMessages(): { steering: string[]; followUp: string[] };
+			};
+			const queued = () =>
+				queue === "steer" ? runtime.session.getSteeringMessages() : runtime.session.getFollowUpMessages();
+			const shown = () => {
+				const all = probe.getAllQueuedMessages();
+				return queue === "steer" ? all.steering : all.followUp;
+			};
+			const errors = vi.spyOn(mode, "showError" as never);
+			const running = runtime.session.prompt("running");
+			const unsubscribe = runtime.session.subscribe((event) => {
+				const list = event.type === "queue_update" ? (queue === "steer" ? event.steering : event.followUp) : [];
+				if (list.includes("transfer")) throw new Error("synthetic listener failure");
+			});
+			try {
+				await vi.waitFor(() => expect(runEntered).toBe(true));
+				probe.queueCompactionMessage("transfer", queue);
+				const inputId = runtime.session.getPendingInputs().find((e) => e.stage === "compaction")!.inputId;
+				await probe.flushCompactionQueue();
+				// Committed and accepted: the transfer left the compaction list and shows once.
+				expect(queued()).toEqual(["transfer"]);
+				expect(shown()).toEqual(["transfer"]);
+				// The late notification failure is reported once, after acceptance.
+				await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1));
+				unsubscribe();
+				await probe.flushCompactionQueue();
+				// A direct resubmission of the same ID reports acceptance without enqueueing it again.
+				let disposition: string | undefined;
+				await runtime.session.prompt("transfer", {
+					input: { inputId, source: "interactive" },
+					streamingBehavior: queue,
+					preflightResult: (result) => {
+						disposition = result;
+					},
+				});
+				expect(disposition).toBe("queued");
+				const again = queue === "steer" ? runtime.session.steer : runtime.session.followUp;
+				expect(
+					await again.call(runtime.session, "transfer", undefined, { input: { inputId, source: "interactive" } }),
+				).toBe("queued");
+				expect(queued()).toEqual(["transfer"]);
+				release();
+				await running;
+				await runtime.session.waitForIdle();
+				expect(delivered).toEqual([inputId]);
+			} finally {
+				unsubscribe();
+				release();
+				await running;
+			}
+		});
+	}
+
 	it("preserves IDs through compaction, transforms, acceptance and actual user-message consumption", async () => {
 		const started: Array<{ inputId?: string; text: string }> = [];
 		const consumed: string[] = [];
