@@ -36,10 +36,7 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 
 	async function createRuntime(extraExtension?: ExtensionFactory) {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-editor-history-"));
-		writeFileSync(
-			join(tempDir, "settings.json"),
-			JSON.stringify({ quietStartup: true, theme: "dark", enableInstallTelemetry: false }),
-		);
+		writeFileSync(join(tempDir, "settings.json"), JSON.stringify({ quietStartup: true, theme: "dark" }));
 		const faux = registerFauxProvider();
 		faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer")]);
 		const authStorage = AuthStorage.inMemory();
