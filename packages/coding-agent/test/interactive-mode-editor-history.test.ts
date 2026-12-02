@@ -471,6 +471,91 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		});
 	}
 
+	for (const order of ["steer first", "prompt first"] as const) {
+		it(`overlapping submissions of one reservation commit and deliver it once (${order})`, async () => {
+			let releaseRun!: () => void;
+			let releaseInput!: () => void;
+			const runGate = new Promise<void>((resolve) => {
+				releaseRun = resolve;
+			});
+			const inputGate = new Promise<void>((resolve) => {
+				releaseInput = resolve;
+			});
+			let runEntered = false;
+			let inputEntered = 0;
+			const delivered: Array<string | undefined> = [];
+			const { runtime } = await createRuntime((pi) => {
+				pi.on("before_agent_start", async () => {
+					if (runEntered) return;
+					runEntered = true;
+					await runGate;
+				});
+				pi.on("input", async (event) => {
+					if (event.text !== "same reservation") return;
+					inputEntered++;
+					await inputGate;
+				});
+				pi.on("message_start", (event) => {
+					if (event.message.role === "user" && contentText(event.message.content, "") === "same reservation")
+						delivered.push(event.input?.inputId);
+				});
+			});
+			const session = runtime.session;
+			const running = session.prompt("running");
+			try {
+				await vi.waitFor(() => expect(runEntered).toBe(true));
+				const input = session.beginInput("interactive");
+				const viaSteer = () => session.steer("same reservation", undefined, { input });
+				const viaPrompt = () => session.prompt("same reservation", { input, streamingBehavior: "followUp" });
+				const [first, second] = order === "steer first" ? [viaSteer(), viaPrompt()] : [viaPrompt(), viaSteer()];
+				await vi.waitFor(() => expect(inputEntered).toBe(1));
+				// The second call is refused at once, without touching the first call's reservation.
+				await expect(second).rejects.toThrow(`Input ${input.inputId} is already being submitted`);
+				expect(session.getPendingInputs().find((e) => e.inputId === input.inputId)?.stage).toBe("preflight");
+				releaseInput();
+				await first;
+				expect(inputEntered).toBe(1);
+				expect(session.getSteeringMessages().length + session.getFollowUpMessages().length).toBe(1);
+				// Once committed, a later submission of the same ID reports queued and adds nothing.
+				expect(await session.followUp("same reservation", undefined, { input })).toBe("queued");
+				expect(session.getSteeringMessages().length + session.getFollowUpMessages().length).toBe(1);
+				releaseRun();
+				await running;
+				await session.waitForIdle();
+				expect(delivered).toEqual([input.inputId]);
+			} finally {
+				releaseInput();
+				releaseRun();
+				await running;
+			}
+		});
+	}
+
+	it("a reservation cannot start at stage queued, and a queued stage without an entry never reports acceptance", async () => {
+		const { runtime } = await createRuntime();
+		const session = runtime.session;
+		expect(() => session.beginInput("interactive", "queued" as never)).toThrow(
+			"Cannot reserve an input at stage queued",
+		);
+		expect(session.getPendingInputs()).toEqual([]);
+		// Simulate a broken invariant: the stage says queued but no queue holds the entry.
+		const input = session.beginInput("interactive");
+		const pending = Reflect.get(session, "_pendingInputs") as Map<string, { stage: string }>;
+		pending.get(input.inputId)!.stage = "queued";
+		let disposition: string | undefined;
+		await expect(
+			session.prompt("phantom", {
+				input,
+				preflightResult: (result) => {
+					disposition = result;
+				},
+			}),
+		).rejects.toThrow(`Input ${input.inputId} is marked queued but has no queue entry`);
+		expect(disposition).toBeUndefined();
+		await expect(session.steer("phantom", undefined, { input })).rejects.toThrow("has no queue entry");
+		expect(session.pendingMessageCount).toBe(0);
+	});
+
 	it("preserves IDs through compaction, transforms, acceptance and actual user-message consumption", async () => {
 		const started: Array<{ inputId?: string; text: string }> = [];
 		const consumed: string[] = [];

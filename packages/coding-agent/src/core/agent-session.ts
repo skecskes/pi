@@ -442,6 +442,8 @@ export class AgentSession {
 	private _followUpSubmitted: Array<{ message: AgentMessage; text: string; input: InputIdentity }> = [];
 	private _messageInputs = new WeakMap<AgentMessage, InputIdentity>();
 	private _pendingInputs = new Map<string, PendingInput>();
+	/** Reservations a prompt(), steer() or followUp() call is currently submitting: one call per ID at a time. */
+	private readonly _submittingInputs = new Set<string>();
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -2260,9 +2262,11 @@ export class AgentSession {
 		// Already committed to a queue (for example a retry after a notification failed): it will be
 		// delivered from there. Report acceptance again and never enqueue the same ID twice.
 		if (pending.stage === "queued") {
+			this._assertQueuedEntry(input.inputId);
 			options?.preflightResult?.("queued");
 			return;
 		}
+		this._claimSubmission(input.inputId);
 		const previousStage = pending.stage;
 		pending.stage = "preflight";
 		try {
@@ -2302,7 +2306,25 @@ export class AgentSession {
 			throw error;
 		} finally {
 			if (this._pendingInputs.get(input.inputId)?.stage === "preflight") this._pendingInputs.delete(input.inputId);
+			this._submittingInputs.delete(input.inputId);
 		}
+	}
+
+	/**
+	 * Take the one submission slot of a reservation. A second overlapping prompt(), steer() or
+	 * followUp() with the same ID is refused before it touches the reservation, so it can neither
+	 * enqueue a second copy nor delete or restore the first call's state.
+	 */
+	private _claimSubmission(inputId: string): void {
+		if (this._submittingInputs.has(inputId)) throw new Error(`Input ${inputId} is already being submitted`);
+		this._submittingInputs.add(inputId);
+	}
+
+	/** A reservation at stage "queued" must have its Session queue entry; never report a phantom acceptance. */
+	private _assertQueuedEntry(inputId: string): void {
+		const queued = (entry: { input: InputIdentity }) => entry.input.inputId === inputId;
+		if (!this._steeringSubmitted.some(queued) && !this._followUpSubmitted.some(queued))
+			throw new Error(`Input ${inputId} is marked queued but has no queue entry`);
 	}
 
 	/**
@@ -2447,7 +2469,11 @@ export class AgentSession {
 	): Promise<QueuedInputDisposition> {
 		const pending = this._pendingInputs.get(input.inputId);
 		if (!pending) return "handled";
-		if (pending.stage === "queued") return "queued"; // already committed; never enqueue an ID twice
+		if (pending.stage === "queued") {
+			this._assertQueuedEntry(input.inputId);
+			return "queued"; // already committed; never enqueue an ID twice
+		}
+		this._claimSubmission(input.inputId);
 		const previousStage = pending.stage;
 		pending.stage = "preflight";
 		try {
@@ -2479,6 +2505,7 @@ export class AgentSession {
 			throw error;
 		} finally {
 			if (this._pendingInputs.get(input.inputId)?.stage === "preflight") this._pendingInputs.delete(input.inputId);
+			this._submittingInputs.delete(input.inputId);
 		}
 	}
 
@@ -2539,7 +2566,7 @@ export class AgentSession {
 	): Promise<void> {
 		const pending = this._pendingInputs.get(input.inputId);
 		if (!pending) return;
-		pending.stage = "queued";
+		if (pending.stage === "queued") throw new Error(`Input ${input.inputId} is already queued`);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
@@ -2550,8 +2577,10 @@ export class AgentSession {
 		this._steeringSubmitted.push({ message, text: submittedText, input });
 		this._messageInputs.set(message, input);
 		this.agent.steer(message);
-		// Both queue representations are committed: report acceptance before any notification,
-		// so a failing queue_update subscriber or observer cannot make the caller retry it.
+		// Both queue representations are committed: only now is the input queued. Report acceptance
+		// before any notification, so a failing queue_update subscriber or observer cannot make the
+		// caller retry it.
+		pending.stage = "queued";
 		onQueued?.();
 		this._emitQueueUpdate();
 		await this._emitQueuedInputAdded("steer", submittedText, text, input);
@@ -2569,7 +2598,7 @@ export class AgentSession {
 	): Promise<void> {
 		const pending = this._pendingInputs.get(input.inputId);
 		if (!pending) return;
-		pending.stage = "queued";
+		if (pending.stage === "queued") throw new Error(`Input ${input.inputId} is already queued`);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
@@ -2580,8 +2609,10 @@ export class AgentSession {
 		this._followUpSubmitted.push({ message, text: submittedText, input });
 		this._messageInputs.set(message, input);
 		this.agent.followUp(message);
-		// Both queue representations are committed: report acceptance before any notification,
-		// so a failing queue_update subscriber or observer cannot make the caller retry it.
+		// Both queue representations are committed: only now is the input queued. Report acceptance
+		// before any notification, so a failing queue_update subscriber or observer cannot make the
+		// caller retry it.
+		pending.stage = "queued";
 		onQueued?.();
 		this._emitQueueUpdate();
 		await this._emitQueuedInputAdded("followUp", submittedText, text, input);
@@ -2781,9 +2812,11 @@ export class AgentSession {
 	/** Reserve a submission before asynchronous work. Reuse an ID only when moving a local UI submission to a new session. */
 	beginInput(
 		source: InputSource,
-		stage: PendingInput["stage"] = "preflight",
+		stage: "preflight" | "compaction" = "preflight",
 		inputId: string = randomUUID(),
 	): InputIdentity {
+		// "queued" is set only when a queue entry is committed; a reservation cannot claim it.
+		if (stage !== "preflight" && stage !== "compaction") throw new Error(`Cannot reserve an input at stage ${stage}`);
 		const input = { inputId, source };
 		this._pendingInputs.set(input.inputId, { ...input, stage, since: Date.now() });
 		return input;
