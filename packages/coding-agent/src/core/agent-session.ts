@@ -2415,12 +2415,14 @@ export class AgentSession {
 				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 			);
 		}
+		// Acceptance is the queue commit, not the end of queued_input_added observers: a slow
+		// observer must not hold back the caller (for example the next compaction transfer).
+		const accepted = () => options.preflightResult?.("queued");
 		if (options.streamingBehavior === "followUp") {
-			await this._queueFollowUp(text, images, originalText, options.input);
+			await this._queueFollowUp(text, images, originalText, options.input, accepted);
 		} else {
-			await this._queueSteer(text, images, originalText, options.input);
+			await this._queueSteer(text, images, originalText, options.input, accepted);
 		}
-		options.preflightResult?.("queued");
 	}
 
 	/**
@@ -2579,6 +2581,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		submittedText = text,
 		input: InputIdentity = this.beginInput("extension"),
+		onQueued?: () => void,
 	): Promise<void> {
 		const pending = this._pendingInputs.get(input.inputId);
 		if (!pending) return;
@@ -2595,6 +2598,7 @@ export class AgentSession {
 		this.agent.steer(message);
 		// Commit both queue representations before notifying reentrant or async observers.
 		this._emitQueueUpdate();
+		onQueued?.();
 		await this._emitQueuedInputAdded("steer", submittedText, text, input);
 	}
 
@@ -2606,6 +2610,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		submittedText = text,
 		input: InputIdentity = this.beginInput("extension"),
+		onQueued?: () => void,
 	): Promise<void> {
 		const pending = this._pendingInputs.get(input.inputId);
 		if (!pending) return;
@@ -2622,6 +2627,7 @@ export class AgentSession {
 		this.agent.followUp(message);
 		// Commit both queue representations before notifying reentrant or async observers.
 		this._emitQueueUpdate();
+		onQueued?.();
 		await this._emitQueuedInputAdded("followUp", submittedText, text, input);
 	}
 

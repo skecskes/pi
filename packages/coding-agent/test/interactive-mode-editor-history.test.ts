@@ -345,6 +345,60 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		}
 	});
 
+	it("a paused queued_input_added observer does not hold back the next compaction transfer", async () => {
+		let openRun!: () => void;
+		let openObserver!: () => void;
+		let runEntered = false;
+		let observerEntered = false;
+		const runGate = new Promise<void>((resolve) => {
+			openRun = resolve;
+		});
+		const observerGate = new Promise<void>((resolve) => {
+			openObserver = resolve;
+		});
+		const { runtime, mode } = await createRuntime((pi) => {
+			pi.on("before_agent_start", async () => {
+				if (runEntered) return;
+				runEntered = true;
+				await runGate;
+			});
+			pi.on("queued_input_added", async (event, ctx) => {
+				const queued = ctx.getPendingInputs().some((e) => e.inputId === event.inputId && e.stage === "queued");
+				if (event.text !== "transfer one" || !queued) return;
+				observerEntered = true;
+				await observerGate;
+			});
+		});
+		const probe = mode as unknown as {
+			queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
+			flushCompactionQueue(): Promise<void>;
+			getAllQueuedMessages(): { steering: string[]; followUp: string[] };
+		};
+		const running = runtime.session.prompt("running");
+		let flush: Promise<void> | undefined;
+		try {
+			await vi.waitFor(() => expect(runEntered).toBe(true));
+			probe.queueCompactionMessage("transfer one", "steer");
+			probe.queueCompactionMessage("transfer two", "followUp");
+			let flushed = false;
+			flush = probe.flushCompactionQueue().then(() => {
+				flushed = true;
+			});
+			await vi.waitFor(() => expect(observerEntered).toBe(true));
+			// Both transfers reach the session queue and the flush finishes while the first observer is paused.
+			await vi.waitFor(() => expect(flushed).toBe(true));
+			expect(runtime.session.getSteeringMessages()).toEqual(["transfer one"]);
+			expect(runtime.session.getFollowUpMessages()).toEqual(["transfer two"]);
+			expect(probe.getAllQueuedMessages()).toEqual({ steering: ["transfer one"], followUp: ["transfer two"] });
+			expect(runtime.session.getPendingInputs().map((e) => e.stage)).toEqual(["preflight", "queued", "queued"]);
+		} finally {
+			openObserver();
+			await flush;
+			openRun();
+			await running;
+		}
+	});
+
 	it("preserves IDs through compaction, transforms, acceptance and actual user-message consumption", async () => {
 		const started: Array<{ inputId?: string; text: string }> = [];
 		const consumed: string[] = [];
