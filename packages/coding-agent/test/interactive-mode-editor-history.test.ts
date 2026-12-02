@@ -531,6 +531,49 @@ describe("InteractiveMode editor history across fresh extension instances", () =
 		});
 	}
 
+	it("beginInput refuses an ID still pending or queued in the session, so it is delivered once; a spent ID can be reused", async () => {
+		let releaseRun!: () => void;
+		const runGate = new Promise<void>((resolve) => {
+			releaseRun = resolve;
+		});
+		let runEntered = false;
+		const delivered: Array<string | undefined> = [];
+		const { runtime } = await createRuntime((pi) => {
+			pi.on("before_agent_start", async () => {
+				if (runEntered) return;
+				runEntered = true;
+				await runGate;
+			});
+			pi.on("message_start", (event) => {
+				if (event.message.role === "user" && contentText(event.message.content, "") === "reused")
+					delivered.push(event.input?.inputId);
+			});
+		});
+		const session = runtime.session;
+		const running = session.prompt("running");
+		try {
+			await vi.waitFor(() => expect(runEntered).toBe(true));
+			const reserved = session.beginInput("interactive");
+			expect(() => session.beginInput("interactive", "preflight", reserved.inputId)).toThrow(
+				`Input ${reserved.inputId} is already reserved in this session`,
+			);
+			expect(await session.steer("reused", undefined, { input: reserved })).toBe("queued");
+			expect(() => session.beginInput("interactive", "compaction", reserved.inputId)).toThrow("already reserved");
+			expect(session.getPendingInputs().find((e) => e.inputId === reserved.inputId)?.stage).toBe("queued");
+			expect(await session.followUp("reused", undefined, { input: reserved })).toBe("queued");
+			expect(session.getSteeringMessages().length + session.getFollowUpMessages().length).toBe(1);
+			releaseRun();
+			await running;
+			await session.waitForIdle();
+			expect(delivered).toEqual([reserved.inputId]);
+			// Delivered and spent: the ID may be reserved again.
+			expect(session.beginInput("interactive", "preflight", reserved.inputId)).toEqual(reserved);
+		} finally {
+			releaseRun();
+			await running;
+		}
+	});
+
 	it("a reservation cannot start at stage queued, and a queued stage without an entry never reports acceptance", async () => {
 		const { runtime } = await createRuntime();
 		const session = runtime.session;

@@ -2862,7 +2862,10 @@ export class AgentSession {
 		return { steering, followUp };
 	}
 
-	/** Reserve a submission before asynchronous work. Reuse an ID only when moving a local UI submission to a new session. */
+	/**
+	 * Reserve a submission before asynchronous work. Reuse an ID only when moving a local UI submission to a
+	 * new session; an ID still pending or being submitted in this session is refused.
+	 */
 	beginInput(
 		source: InputSource,
 		stage: "preflight" | "compaction" = "preflight",
@@ -2870,6 +2873,10 @@ export class AgentSession {
 	): InputIdentity {
 		// "queued" is set only when a queue entry is committed; a reservation cannot claim it.
 		if (stage !== "preflight" && stage !== "compaction") throw new Error(`Cannot reserve an input at stage ${stage}`);
+		// Re-reserving a live ID would reset its stage while its queue entry or submission remains,
+		// so a later submission could enqueue it twice. A spent ID (delivered or cleared) may be reused.
+		if (this._pendingInputs.has(inputId) || this._submittingInputs.has(inputId))
+			throw new Error(`Input ${inputId} is already reserved in this session`);
 		const input = { inputId, source };
 		this._pendingInputs.set(input.inputId, { ...input, stage, since: Date.now() });
 		return input;
