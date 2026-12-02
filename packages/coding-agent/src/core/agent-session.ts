@@ -2257,6 +2257,12 @@ export class AgentSession {
 		}
 		const pending = this._pendingInputs.get(input.inputId);
 		if (!pending) return;
+		// Already committed to a queue (for example a retry after a notification failed): it will be
+		// delivered from there. Report acceptance again and never enqueue the same ID twice.
+		if (pending.stage === "queued") {
+			options?.preflightResult?.("queued");
+			return;
+		}
 		const previousStage = pending.stage;
 		pending.stage = "preflight";
 		try {
@@ -2441,6 +2447,7 @@ export class AgentSession {
 	): Promise<QueuedInputDisposition> {
 		const pending = this._pendingInputs.get(input.inputId);
 		if (!pending) return "handled";
+		if (pending.stage === "queued") return "queued"; // already committed; never enqueue an ID twice
 		const previousStage = pending.stage;
 		pending.stage = "preflight";
 		try {
@@ -2543,9 +2550,10 @@ export class AgentSession {
 		this._steeringSubmitted.push({ message, text: submittedText, input });
 		this._messageInputs.set(message, input);
 		this.agent.steer(message);
-		// Commit both queue representations before notifying reentrant or async observers.
-		this._emitQueueUpdate();
+		// Both queue representations are committed: report acceptance before any notification,
+		// so a failing queue_update subscriber or observer cannot make the caller retry it.
 		onQueued?.();
+		this._emitQueueUpdate();
 		await this._emitQueuedInputAdded("steer", submittedText, text, input);
 	}
 
@@ -2572,9 +2580,10 @@ export class AgentSession {
 		this._followUpSubmitted.push({ message, text: submittedText, input });
 		this._messageInputs.set(message, input);
 		this.agent.followUp(message);
-		// Commit both queue representations before notifying reentrant or async observers.
-		this._emitQueueUpdate();
+		// Both queue representations are committed: report acceptance before any notification,
+		// so a failing queue_update subscriber or observer cannot make the caller retry it.
 		onQueued?.();
+		this._emitQueueUpdate();
 		await this._emitQueuedInputAdded("followUp", submittedText, text, input);
 	}
 
