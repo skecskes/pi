@@ -107,7 +107,7 @@ describe("queued input observation", () => {
 
 	/** A stream that completes once it sees `marker` among the user texts, otherwise stays open. */
 	function markerCompletingAgent(marker: string): Agent {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-sonnet-4-6")!;
 		return new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: "Test", tools: [] },
@@ -167,6 +167,75 @@ describe("queued input observation", () => {
 		await firstPrompt.catch(() => {});
 	});
 
+	// Upstream #12186: a prompt that loses the start race to another prompt is queued into that run. It must
+	// keep its own submission identity through the queue, as a prompt queued into a streaming run does.
+	it("queues a prompt that lost the start race with its own identity", async () => {
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: getModel("anthropic", "claude-sonnet-4-6")!, systemPrompt: "Test", tools: [] },
+			streamFn: () => {
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: createAssistantMessage("") });
+					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Done") });
+				});
+				return stream;
+			},
+		});
+		const addedEvents: AddedEvent[] = [];
+		const delivered: Array<{ text: string; inputId: string | undefined }> = [];
+		await createSession(agent, addedEvents, false, [
+			(pi) => {
+				pi.on("message_start", (event) => {
+					if (event.message.role === "user")
+						delivered.push({ text: userTextsOf([event.message])[0]!, inputId: event.input?.inputId });
+				});
+			},
+		]);
+		const first = session.beginInput("interactive");
+		const second = session.beginInput("rpc");
+		const verdicts: Record<string, string> = {};
+		let secondStageAtAcceptance: string | undefined;
+
+		await Promise.all([
+			session.prompt("first", {
+				input: first,
+				streamingBehavior: "followUp",
+				preflightResult: (verdict) => {
+					verdicts.first = verdict;
+				},
+			}),
+			session.prompt("second", {
+				input: second,
+				streamingBehavior: "followUp",
+				preflightResult: (verdict) => {
+					verdicts.second = verdict;
+					secondStageAtAcceptance = session
+						.getPendingInputs()
+						.find((pending) => pending.inputId === second.inputId)?.stage;
+				},
+			}),
+		]);
+
+		expect(verdicts).toEqual({ first: "started", second: "queued" });
+		expect(secondStageAtAcceptance).toBe("queued");
+		expect(addedEvents).toEqual([
+			{
+				type: "queued_input_added",
+				queue: "followUp",
+				text: "second",
+				queuedText: "second",
+				inputId: second.inputId,
+				source: "rpc",
+			},
+		]);
+		expect(delivered).toEqual([
+			{ text: "first", inputId: first.inputId },
+			{ text: "second", inputId: second.inputId },
+		]);
+		expect(session.getPendingInputs()).toEqual([]);
+	});
+
 	it.each([
 		["steer", "one-at-a-time"],
 		["steer", "all"],
@@ -181,7 +250,7 @@ describe("queued input observation", () => {
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: getModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: "Test", tools: [] },
+			initialState: { model: getModel("anthropic", "claude-sonnet-4-6")!, systemPrompt: "Test", tools: [] },
 			streamFn: () => {
 				const stream = createAssistantMessageEventStream();
 				const complete = () => {
